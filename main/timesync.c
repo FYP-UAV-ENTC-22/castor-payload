@@ -29,6 +29,7 @@ static volatile int64_t g_set_at_us;
 
 bool timesync_valid(void) { return g_valid; }
 bool timesync_real(void) { return g_real; }
+bool timesync_from_gps(void) { return g_real && !strncmp((const char *)g_src, "GPS", 3); }
 
 int64_t timesync_unix_us(void)
 {
@@ -75,9 +76,12 @@ static void own_time_at_boot(void)
     int64_t last = 0;
     nvs_handle_t h;
     if (nvs_open("ts", NVS_READONLY, &h) == ESP_OK) { nvs_get_i64(h, "last", &last); nvs_close(h); }
-    int64_t b = build_unix();
-    timesync_set_unix_us((last > b ? last : b) * 1000000, "OWN ");
-    printf("I time: own clock from %s\n", last > b ? "last saved time" : "firmware build time");
+    // The saved time when there is one (it was real when saved, and is at most 5 min old plus the
+    // time the power was off). The build time only on a fresh ESP: __DATE__/__TIME__ are the build
+    // machine's local time, so take its UTC offset off (BUILD_UTC_OFFSET_S from CMake).
+    int64_t b = build_unix() - BUILD_UTC_OFFSET_S;
+    timesync_set_unix_us((last > 0 ? last : b) * 1000000, "OWN ");
+    printf("I time: own clock from %s\n", last > 0 ? "last saved time" : "firmware build time");
 }
 
 static void save_task(void *arg)

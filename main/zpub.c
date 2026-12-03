@@ -73,6 +73,9 @@ static uint8_t dep_mac[MAX_DEPLOYERS][6];
 static int n_dep;
 static volatile uint32_t dep_here;  // bit i = deploy laptop i is connected
 static volatile int pub_hz = 70;
+// Where the pose comes from: the flight controller (default, mavfc.c) or a test pose at pub_hz.
+static volatile bool src_test;
+static volatile int64_t last_pub_us;
 static volatile uint32_t seq;
 static volatile bool kick;          // a station joined: look names up again soon
 
@@ -83,19 +86,22 @@ static void u32(cdr_t *c, uint32_t v) { al(c, 4); memcpy(c->b + c->n, &v, 4); c-
 static void f64(cdr_t *c, double v) { al(c, 8); memcpy(c->b + c->n, &v, 8); c->n += 8; }
 static void str(cdr_t *c, const char *s) { uint32_t l = strlen(s) + 1; u32(c, l); memcpy(c->b + c->n, s, l); c->n += l; }
 
-static size_t odom_cdr(uint8_t *buf, int64_t t_us, uint32_t sq, const double p[3], const double q[4], const double v[3])
+// q is w, x, y, z (ROS order on the wire is x, y, z, w). seq >= 0: test pose, written into
+// pose.covariance[0] so a probe can count losses; real poses leave the covariance 0 (unknown).
+static size_t odom_cdr(uint8_t *buf, int64_t t_us, int64_t sq, const double p[3], const double q[4], const double v[3],
+                       const double w[3])
 {
     cdr_t c = { buf, 0 };
     buf[0] = 0x00; buf[1] = 0x01; buf[2] = 0; buf[3] = 0;   // CDR_LE
     c.n = 4;
     u32(&c, (uint32_t)(t_us / 1000000)); u32(&c, (uint32_t)(t_us % 1000000) * 1000);
-    str(&c, "payload_world");
-    str(&c, "payload");
+    str(&c, "odom");           // the payload FC's local frame (ENU), like a drone's vehicle/odom
+    str(&c, "base_link");
     for (int i = 0; i < 3; i++) f64(&c, p[i]);
-    for (int i = 0; i < 4; i++) f64(&c, q[i]);
-    for (int i = 0; i < 36; i++) f64(&c, i == 0 ? (double)sq : 0.0);
+    f64(&c, q[1]); f64(&c, q[2]); f64(&c, q[3]); f64(&c, q[0]);
+    for (int i = 0; i < 36; i++) f64(&c, i == 0 && sq >= 0 ? (double)sq : 0.0);
     for (int i = 0; i < 3; i++) f64(&c, v[i]);
-    for (int i = 0; i < 3; i++) f64(&c, 0.0);
+    for (int i = 0; i < 3; i++) f64(&c, w[i]);
     for (int i = 0; i < 36; i++) f64(&c, 0.0);
     return c.n;
 }
@@ -110,6 +116,7 @@ static void save(void)
     nvs_set_str(h, "names", all);
     nvs_set_i32(h, "hz", pub_hz);
     nvs_set_i32(h, "mode", pub_mode);
+    nvs_set_u8(h, "test", src_test);
     nvs_set_blob(h, "dmac", dep_mac, n_dep * 6);
     nvs_commit(h); nvs_close(h);
 }
@@ -133,6 +140,7 @@ void zpub_load(void)
         size_t n = sizeof all; nvs_get_str(h, "names", all, &n);
         int32_t v; if (nvs_get_i32(h, "hz", &v) == ESP_OK) pub_hz = v;
         if (nvs_get_i32(h, "mode", &v) == ESP_OK) pub_mode = v;
+        uint8_t t8; if (nvs_get_u8(h, "test", &t8) == ESP_OK) src_test = t8;
         size_t bl = sizeof dep_mac;
         if (nvs_get_blob(h, "dmac", dep_mac, &bl) == ESP_OK) n_dep = bl / 6;
         else n_dep = -1;
@@ -314,20 +322,9 @@ static void sender_task(void *arg)
     }
 }
 
-static void pose_task(void *arg)
+// Puts one serialised pose into every drone's slot (newest wins) and wakes the senders.
+static void fan_out(const uint8_t *buf, size_t n)
 {
-    static uint8_t buf[MSG_MAX];
-    TickType_t last = xTaskGetTickCount();
-    for (;;) {
-        int period = 1000 / (pub_hz > 0 ? pub_hz : 1);
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(period));
-        if (!pub_on) continue;
-        int64_t t = timesync_valid() ? timesync_unix_us() : esp_timer_get_time();
-        double s = esp_timer_get_time() / 1e6;
-        double pos[3] = { 2.0 * __builtin_sin(s * 0.5), 2.0 * __builtin_cos(s * 0.5), 1.5 };
-        double q[4] = { 0, 0, __builtin_sin(s * 0.25), __builtin_cos(s * 0.25) };
-        double v[3] = { __builtin_cos(s * 0.5), -__builtin_sin(s * 0.5), 0 };
-        size_t n = odom_cdr(buf, t, seq, pos, q, v);
         for (int i = 0; i < n_peers; i++) {
             peer_t *p = &P[i];
             if (!p->up) continue;
@@ -338,6 +335,31 @@ static void pose_task(void *arg)
             xTaskNotifyGive(p->sender);
         }
         seq++;
+        last_pub_us = esp_timer_get_time();
+}
+
+void zpub_publish(int64_t t_us, const double p[3], const double q[4], const double v_body[3], const double w[3])
+{
+    static uint8_t buf[MSG_MAX];
+    if (!pub_on || src_test) return;
+    fan_out(buf, odom_cdr(buf, t_us, -1, p, q, v_body, w));
+}
+
+static void pose_task(void *arg)
+{
+    static uint8_t buf[MSG_MAX];
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        int period = 1000 / (pub_hz > 0 ? pub_hz : 1);
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(period));
+        if (!pub_on || !src_test) continue;
+        int64_t t = timesync_valid() ? timesync_unix_us() : esp_timer_get_time();
+        double s = esp_timer_get_time() / 1e6;
+        double pos[3] = { 2.0 * __builtin_sin(s * 0.5), 2.0 * __builtin_cos(s * 0.5), 1.5 };
+        double q[4] = { __builtin_cos(s * 0.25), 0, 0, __builtin_sin(s * 0.25) };
+        double v[3] = { __builtin_cos(s * 0.5), -__builtin_sin(s * 0.5), 0 };
+        double w[3] = { 0, 0, 0.25 };
+        fan_out(buf, odom_cdr(buf, t, seq, pos, q, v, w));
     }
 }
 
@@ -367,13 +389,15 @@ bool zpub_link(int i, zpub_link_t *out)
 int zpub_peer_count(void) { return n_peers; }
 const char *zpub_peer_ip(int i) { return i >= 0 && i < n_peers ? P[i].ip : ""; }
 bool zpub_peer_up(int i) { return i >= 0 && i < n_peers && P[i].up; }
-bool zpub_streaming(void) { return pub_on; }
+bool zpub_streaming(void) { return pub_on && last_pub_us && esp_timer_get_time() - last_pub_us < 500000; }
+bool zpub_enabled(void) { return pub_on; }
+bool zpub_test_source(void) { return src_test; }
 const char *zpub_peer_name(int i) { return i >= 0 && i < n_peers ? P[i].name : ""; }
 
 void zpub_status(void)
 {
     static const char *mn[] = { "off", "on", "auto" };
-    printf(" pub=%d mode=%s deploy=%s armed=%d hz=%d seq=%lu", pub_on, mn[pub_mode], dep_here ? "yes" : "no", fc_armed, pub_hz, (unsigned long)seq);
+    printf(" pub=%d src=%s mode=%s deploy=%s armed=%d hz=%d seq=%lu", pub_on, src_test ? "test" : "fc", mn[pub_mode], dep_here ? "yes" : "no", fc_armed, pub_hz, (unsigned long)seq);
     for (int i = 0; i < n_peers; i++) {
         peer_t *p = &P[i];
         printf(" [%s %s %s sent=%lu fail=%lu repl=%lu reopen=%lu err=%d putmax=%lu]", p->name, p->ip[0] ? p->ip : "-",
@@ -417,6 +441,11 @@ bool zpub_command(char *cmd, char *rest)
         }
         for (int i = 0; i < n_dep; i++) printf("I deployer " MACSTR "%s\n", MAC2STR(dep_mac[i]), (dep_here >> i) & 1 ? " (here)" : "");
         return true;
+    }
+    if (!strcmp(cmd, "src")) {   // "src fc" (default) or "src test"
+        if (rest && !strcmp(rest, "test")) src_test = true;
+        else if (rest && !strcmp(rest, "fc")) src_test = false;
+        save(); printf("I pose source: %s\n", src_test ? "test pose" : "flight controller"); return true;
     }
     if (!strcmp(cmd, "hz")) {
         int v = rest ? atoi(rest) : 0;

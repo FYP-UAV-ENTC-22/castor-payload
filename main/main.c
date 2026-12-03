@@ -34,14 +34,14 @@
 #include "zpub.h"
 #include "timesync.h"
 #include "lora_link.h"
+#include "mavfc.h"
 
 static esp_netif_t *ap_netif;
 static char g_ssid[33] = "castor-test";
 static char g_psk[65] = "castor@entc";
 static int g_ch = 6;
 static int g_bw = 20;
-static volatile bool g_load = false;
-static volatile uint64_t tcp_in_bytes, tcp_out_bytes, uart_tx_bytes, uart_rx_bytes;
+static volatile uint64_t tcp_in_bytes, tcp_out_bytes;
 static volatile uint32_t sta_join, sta_leave;
 
 // ---------- settings ----------
@@ -195,55 +195,6 @@ static void udp_echo(void *arg)
     }
 }
 
-// ---------- load: flight-controller UART stand-in ----------
-#define LOAD_UART UART_NUM_1
-static uint16_t crc_x25(const uint8_t *p, int n, uint16_t crc)
-{
-    while (n--) {   // MAVLink X.25 CRC, byte by byte like a real parser
-        uint8_t t = *p++ ^ (uint8_t)(crc & 0xff);
-        t ^= t << 4;
-        crc = (crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4);
-    }
-    return crc;
-}
-
-static void load_tx(void *arg)
-{
-    static uint8_t frame[200];
-    for (int i = 0; i < sizeof frame; i++) frame[i] = i;
-    TickType_t last = xTaskGetTickCount();
-    for (;;) {
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(14));        // ~70 Hz
-        if (!g_load) continue;
-        frame[0] = 0xFD;
-        uint16_t c = crc_x25(frame + 1, sizeof frame - 3, 0xffff);
-        frame[sizeof frame - 2] = c & 0xff; frame[sizeof frame - 1] = c >> 8;
-        uart_tx_bytes += uart_write_bytes(LOAD_UART, frame, sizeof frame);
-    }
-}
-
-static void load_rx(void *arg)
-{
-    static uint8_t buf[512];
-    uint16_t crc = 0xffff;
-    for (;;) {
-        int n = uart_read_bytes(LOAD_UART, buf, sizeof buf, pdMS_TO_TICKS(20));
-        if (n > 0) { uart_rx_bytes += n; crc = crc_x25(buf, n, crc); }
-    }
-}
-
-static void load_init(void)
-{
-    uart_config_t u = { .baud_rate = 921600, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
-                        .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT };
-    uart_driver_install(LOAD_UART, 4096, 4096, 0, NULL, 0);
-    uart_param_config(LOAD_UART, &u);
-    uart_set_pin(LOAD_UART, 43, 44, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);   // XIAO D6 TX, D7 RX
-    xTaskCreatePinnedToCore(load_tx, "load_tx", 3072, NULL, 10, NULL, 1);
-    xTaskCreatePinnedToCore(load_rx, "load_rx", 3072, NULL, 10, NULL, 1);
-}
-
-// ---------- status ----------
 static void status_line(void)
 {
     static int64_t last_t;
@@ -277,14 +228,15 @@ static void status_line(void)
     if (sl.num) esp_netif_dhcps_get_clients_by_mac(ap_netif, sl.num, pairs);
 
     uint64_t in = tcp_in_bytes, out = tcp_out_bytes;
-    printf("S t=%lld bw=%d ch=%d/%d sta=%d heap=%lu min=%lu cpu0=%d cpu1=%d esp_in=%.1f esp_out=%.1f load=%d uart_tx=%llu joins=%lu leaves=%lu",
+    printf("S t=%lld bw=%d ch=%d/%d sta=%d heap=%lu min=%lu cpu0=%d cpu1=%d esp_in=%.1f esp_out=%.1f joins=%lu leaves=%lu",
            now / 1000000, bw == WIFI_BW_HT40 ? 40 : 20, pri, sec, sl.num,
            (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(),
            cpu[0], cpu[1], (in - last_in) * 8 / dt / 1e6, (out - last_out) * 8 / dt / 1e6,
-           g_load, uart_tx_bytes, (unsigned long)sta_join, (unsigned long)sta_leave);
+           (unsigned long)sta_join, (unsigned long)sta_leave);
     zpub_status();
     timesync_status();
     lora_status();
+    mavfc_status();
     printf(" |");
     for (int i = 0; i < sl.num; i++)
         printf(" %02x:%02x " IPSTR " %d n=%d", sl.sta[i].mac[4], sl.sta[i].mac[5], IP2STR(&pairs[i].ip),
@@ -325,17 +277,13 @@ static void console_task(void *arg)
             char *n = strtok(NULL, " "), *p = strtok(NULL, " ");
             if (!n || !p || strlen(n) > 32 || strlen(p) < 8 || strlen(p) > 63) { printf("I usage: ssid NAME PSK(8-63)\n"); continue; }
             strcpy(g_ssid, n); strcpy(g_psk, p); save_settings(); restart_ap();
-        } else if (!strcmp(cmd, "load")) {
-            char *a = strtok(NULL, " ");
-            g_load = a && !strcmp(a, "on");
-            printf("I load %s\n", g_load ? "on" : "off");
         } else if (!strcmp(cmd, "status")) {
             status_line();
         } else if (!strcmp(cmd, "reboot")) {
             esp_restart();
         } else {
             char *rest = strtok(NULL, "");
-            if (!zpub_command(cmd, rest) && !timesync_command(cmd, rest) && !lora_command(cmd, rest)) printf("I unknown: %s\n", cmd);
+            if (!zpub_command(cmd, rest) && !timesync_command(cmd, rest) && !lora_command(cmd, rest) && !mavfc_command(cmd, rest)) printf("I unknown: %s\n", cmd);
         }
     }
 }
@@ -357,7 +305,7 @@ void app_main(void)
     load_settings();
     printf("I esp32 router test, ssid=%s ch=%d bw=%d\n", g_ssid, g_ch, g_bw);
     wifi_init();
-    load_init();
+    mavfc_start();
     zpub_load();
     zpub_start();
     timesync_start();

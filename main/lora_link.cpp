@@ -8,7 +8,9 @@
 //   0  u8  0xCA            magic
 //   1  u8  1               version
 //   2  u16 seq
-//   4  u8  flags           bit0 pose stream on, bit1 ESP time is real (laptop/GPS), not its own
+//   4  u8  flags           bit0 poses going out (last 0.5 s), bit1 ESP time is real (laptop/GPS),
+//                          bit2 flight controller heard, bit3 test pose instead of the FC,
+//                          bit4 stream switched on, bit5 FC armed, bit6 ESP time from GPS
 //   5  u8  n               drones that follow, 12 bytes each:
 //      0 u8  drone number  (digits of its name: drone2 -> 2)
 //      1 u8  flags         bit0 on castor-wifi, bit1 stream session open, bit2 link report fresh,
@@ -36,6 +38,7 @@
 extern "C" {
 #include "zpub.h"
 #include "timesync.h"
+#include "mavfc.h"
 }
 #include "lora_link.h"
 
@@ -107,7 +110,8 @@ static void wifi_of(const char *ip, bool *joined, int8_t *rssi)
 static size_t build(uint8_t *b)
 {
     b[0] = 0xCA; b[1] = 1; put16(b + 2, seq++);
-    b[4] = (zpub_streaming() ? 1 : 0) | (timesync_real() ? 2 : 0);
+    b[4] = (zpub_streaming() ? 1 : 0) | (timesync_real() ? 2 : 0) | (mavfc_heard() ? 4 : 0) | (zpub_test_source() ? 8 : 0) |
+           (zpub_enabled() ? 16 : 0) | (mavfc_armed() ? 32 : 0) | (timesync_from_gps() ? 64 : 0);
     int n = zpub_peer_count();
     b[5] = n;
     uint8_t *d = b + 6;

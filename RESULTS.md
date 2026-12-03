@@ -15,6 +15,7 @@ Status 2026-12-03. Hardware: XIAO ESP32-S3 (B8:1F:3F:D7:D3:34) + Wio-SX1262, USB
 
 Stream mode `pub on` (default, saved): starts at power-up and runs with the laptop connected too. `pub off` stops it (later: LoRa command from the app before a deploy). `pub auto` + `deployers MAC...` exists (pause while a listed laptop is connected) but is unused.
 
+| Flight controller | main/mavfc.c | UART1 921600, GPIO43 TX -> FC RX1, GPIO44 RX <- FC TX1 (ArduCopter SERIAL1, MAVLink2). Asks for ATTITUDE_QUATERNION + LOCAL_POSITION_NED at 70 Hz (SET_MESSAGE_INTERVAL, repeated while slower), GLOBAL_POSITION_INT 5 Hz, SYSTEM_TIME 1 Hz; each local position with a fresh attitude -> one Odometry (frame odom/base_link, ENU/FLU, twist in body frame, like the drones' vehicle_interface). No local position without a GPS origin, so nothing is published indoors. GPS time sets the ESP clock; heartbeat gives armed. Console `fc`, `fc raw`, `fc param NAME`, `fc set NAME VALUE`, `fc reboot` (disarmed only), `fc baud N`, `src fc|test`. |
 | LoRa status uplink | main/lora_link.cpp | RadioLib 7.8 (IDF component), Wio-SX1262 found on either kit pinout. Once a second a 42-byte status frame v1 (per drone: on Wi-Fi, session, report, Wi-Fi RSSI, poses/s, delay median/p99/max, time since last pose) at 866.0 MHz SF7 BW125 CR4/5 sync 0x12, 14 dBm, ~94 ms on air. Decoded by castor-dashboard `gcs/swarmgcs/lora.py` (Control page), received by `firmware/lora_ground`. Console `lora on|off|dbm N`. |
 
 ## Console (tools/esp.py SECS COMMAND; only one process may open the port)
@@ -71,8 +72,10 @@ Ideas not done yet: Wi-Fi voice priority (WMM AC_VO / DSCP) for the pose packets
 
 One hop laptop-ESP at 20 MHz: 37 Mbit/s in / 30 out. Laptop -> ESP -> Pi relay: ~15 Mbit/s; to 3 Pis together 13.4-15.4 Mbit/s (10.3-13.9 with UART load). Switching bandwidth by de-authenticating all stations lost all three Pis once: keep 20 MHz fixed.
 
+2026-12-03: the FC's SERIAL1_BAUD was 57 (57600), not 921 as set on 2 Dec; set to 921 over the ESP link (`fc set SERIAL1_BAUD 921`, read back) and rebooted it: attitude 72 Hz, 0 CRC errors at 921600. Indoors: no GPS fix, so no local position and no poses yet.
+
 ## Next
 
-1. Real FC pose: payload ArduCopter (BLITZ F745) MAVLink over UART at 921600 instead of the test pose; GPS time from the FC -> ESP clock; `zpub_set_fc_armed()` from HEARTBEAT.
+1. Real FC pose (done except the outdoor check): payload ArduCopter (BLITZ F745) MAVLink over UART at 921600 instead of the test pose; GPS time from the FC -> ESP clock; `zpub_set_fc_armed()` from HEARTBEAT.
 2. LoRa link to the app (when the second ESP arrives): per-drone link status up, stream on/off down (off during a deploy).
 3. App Set up: the Pi time setting above.

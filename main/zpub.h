@@ -23,7 +23,11 @@ int zpub_peer_count(void);
 const char *zpub_peer_name(int i);
 const char *zpub_peer_ip(int i);
 bool zpub_peer_up(int i);
-bool zpub_streaming(void);
+bool zpub_streaming(void);   // poses went out in the last 0.5 s
+bool zpub_enabled(void);     // pub on
+bool zpub_test_source(void);
+// One real pose (from mavfc.c): q = w, x, y, z; ENU; velocities in the body frame (FLU).
+void zpub_publish(int64_t t_us, const double p[3], const double q[4], const double v_body[3], const double w[3]);
 #ifdef __cplusplus
 }
 #endif
