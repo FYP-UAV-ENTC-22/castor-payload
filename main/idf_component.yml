@@ -1,2 +1,3 @@
 dependencies:
-  espressif/mdns: "^1.8.0"
+  espressif/mdns: ^1.8.0
+  jgromes/radiolib: ^7

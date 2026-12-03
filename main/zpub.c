@@ -193,6 +193,13 @@ static void on_link(z_loaned_sample_t *sample, void *ctx)
     memcpy(&l.max_gap_ms, b + 4 + 20, 4);
     memcpy(&l.stamp_age_ms, b + 4 + 24, 4);
     memcpy(&l.received, b + 4 + 32, 8);
+    l.has_delay = n >= 56;
+    l.delay_p50_ms = l.delay_p99_ms = l.delay_max_ms = -1;
+    if (l.has_delay) {
+        memcpy(&l.delay_p50_ms, b + 4 + 40, 4);
+        memcpy(&l.delay_p99_ms, b + 4 + 44, 4);
+        memcpy(&l.delay_max_ms, b + 4 + 48, 4);
+    }
     l.got_us = esp_timer_get_time();
     p->link = l;
 }
@@ -358,6 +365,9 @@ bool zpub_link(int i, zpub_link_t *out)
 }
 
 int zpub_peer_count(void) { return n_peers; }
+const char *zpub_peer_ip(int i) { return i >= 0 && i < n_peers ? P[i].ip : ""; }
+bool zpub_peer_up(int i) { return i >= 0 && i < n_peers && P[i].up; }
+bool zpub_streaming(void) { return pub_on; }
 const char *zpub_peer_name(int i) { return i >= 0 && i < n_peers ? P[i].name : ""; }
 
 void zpub_status(void)
@@ -371,8 +381,9 @@ void zpub_status(void)
                (unsigned long)p->reopen, p->last_err, (unsigned long)p->put_us_max);
         p->put_us_max = 0;
         zpub_link_t l;
-        if (zpub_link(i, &l)) printf(" [%s link rx=%.0fHz last=%.0fms gap=%.0fms age=%.0fms total=%llu]", p->name, l.rate_hz,
-                                     l.since_last_ms, l.max_gap_ms, l.stamp_age_ms, (unsigned long long)l.received);
+        if (zpub_link(i, &l)) printf(" [%s link rx=%.0fHz last=%.0fms gap=%.0fms age=%.0fms p50=%.1f p99=%.1f max=%.1f total=%llu]", p->name,
+                                     l.rate_hz, l.since_last_ms, l.max_gap_ms, l.stamp_age_ms, l.delay_p50_ms, l.delay_p99_ms,
+                                     l.delay_max_ms, (unsigned long long)l.received);
         else printf(" [%s link none]", p->name);
     }
 }

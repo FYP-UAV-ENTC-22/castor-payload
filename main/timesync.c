@@ -28,6 +28,7 @@ static volatile uint32_t g_requests;
 static volatile int64_t g_set_at_us;
 
 bool timesync_valid(void) { return g_valid; }
+bool timesync_real(void) { return g_real; }
 
 int64_t timesync_unix_us(void)
 {

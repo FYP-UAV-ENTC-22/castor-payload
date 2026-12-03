@@ -15,6 +15,8 @@ Status 2026-12-03. Hardware: XIAO ESP32-S3 (B8:1F:3F:D7:D3:34) + Wio-SX1262, USB
 
 Stream mode `pub on` (default, saved): starts at power-up and runs with the laptop connected too. `pub off` stops it (later: LoRa command from the app before a deploy). `pub auto` + `deployers MAC...` exists (pause while a listed laptop is connected) but is unused.
 
+| LoRa status uplink | main/lora_link.cpp | RadioLib 7.8 (IDF component), Wio-SX1262 found on either kit pinout. Once a second a 42-byte status frame v1 (per drone: on Wi-Fi, session, report, Wi-Fi RSSI, poses/s, delay median/p99/max, time since last pose) at 866.0 MHz SF7 BW125 CR4/5 sync 0x12, 14 dBm, ~94 ms on air. Decoded by castor-dashboard `gcs/swarmgcs/lora.py` (Control page), received by `firmware/lora_ground`. Console `lora on|off|dbm N`. |
+
 ## Console (tools/esp.py SECS COMMAND; only one process may open the port)
 
     ~/lora_esp32_rx/.venv/bin/python tools/esp.py 1.5 status     # S line: stations, heap, per-drone sessions + link reports, time

@@ -33,6 +33,7 @@
 #include "lwip/sockets.h"
 #include "zpub.h"
 #include "timesync.h"
+#include "lora_link.h"
 
 static esp_netif_t *ap_netif;
 static char g_ssid[33] = "castor-test";
@@ -283,6 +284,7 @@ static void status_line(void)
            g_load, uart_tx_bytes, (unsigned long)sta_join, (unsigned long)sta_leave);
     zpub_status();
     timesync_status();
+    lora_status();
     printf(" |");
     for (int i = 0; i < sl.num; i++)
         printf(" %02x:%02x " IPSTR " %d n=%d", sl.sta[i].mac[4], sl.sta[i].mac[5], IP2STR(&pairs[i].ip),
@@ -333,7 +335,7 @@ static void console_task(void *arg)
             esp_restart();
         } else {
             char *rest = strtok(NULL, "");
-            if (!zpub_command(cmd, rest) && !timesync_command(cmd, rest)) printf("I unknown: %s\n", cmd);
+            if (!zpub_command(cmd, rest) && !timesync_command(cmd, rest) && !lora_command(cmd, rest)) printf("I unknown: %s\n", cmd);
         }
     }
 }
@@ -359,6 +361,7 @@ void app_main(void)
     zpub_load();
     zpub_start();
     timesync_start();
+    lora_start();
     xTaskCreatePinnedToCore(tcp_sink, "sink", 4096, NULL, 15, NULL, 1);
     xTaskCreatePinnedToCore(tcp_source, "source", 4096, NULL, 15, NULL, 1);
     xTaskCreatePinnedToCore(udp_echo, "echo", 4096, NULL, 15, NULL, 1);

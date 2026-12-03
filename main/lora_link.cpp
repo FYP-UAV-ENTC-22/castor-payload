@@ -1,0 +1,198 @@
+// LoRa uplink to the ground station: once a second, the status of every drone's pose link.
+//
+// Radio (must match the ground receiver): 866.0 MHz, SF7, BW 125 kHz, CR 4/5, sync word 0x12,
+// preamble 8, CRC on. Wio-SX1262: TCXO 1.8 V on DIO3, DIO2 = RF switch, RXEN high while receiving.
+// Both kit versions are tried (B2B connector, pin header).
+//
+// Frame v1, little endian (the app's swarmgcs/lora.py decodes it):
+//   0  u8  0xCA            magic
+//   1  u8  1               version
+//   2  u16 seq
+//   4  u8  flags           bit0 pose stream on, bit1 ESP time is real (laptop/GPS), not its own
+//   5  u8  n               drones that follow, 12 bytes each:
+//      0 u8  drone number  (digits of its name: drone2 -> 2)
+//      1 u8  flags         bit0 on castor-wifi, bit1 stream session open, bit2 link report fresh,
+//                          bit3 delay figures valid
+//      2 i8  Wi-Fi RSSI of the drone at the ESP [dBm], 0 if not on castor-wifi
+//      3 u8  poses received in the last second (from the drone's report)
+//      4 u16 delay median [0.1 ms]   (this second's poses, 0xFFFF = none)
+//      6 u16 delay p99    [0.1 ms]
+//      8 u16 delay max    [0.1 ms]
+//     10 u16 time since the drone's newest pose [ms], 0xFFFF = none
+// Nothing is received yet; commands from the app (stream on/off) come later.
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <RadioLib.h>
+#include "hal/ESP-IDF/EspHal.h"
+#include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "lwip/ip4_addr.h"
+#include "nvs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+extern "C" {
+#include "zpub.h"
+#include "timesync.h"
+}
+#include "lora_link.h"
+
+#define LORA_FREQ_MHZ 866.0
+#define LORA_BW_KHZ 125.0
+#define LORA_SF 7
+#define LORA_CR 5
+#define LORA_SYNCWORD 0x12
+#define LORA_PREAMBLE 8
+#define LORA_TCXO_V 1.8
+
+struct Pinout { const char *name; int nss, dio1, rst, busy, rxen; };
+static const Pinout pinouts[] = {
+    {"B2B connector kit", 41, 39, 42, 40, 38},
+    {"pin header version", 5, 2, 3, 4, 6},
+};
+
+static EspHal *hal;
+static Module *mod;
+static SX1262 *radio;
+static const Pinout *found;
+static volatile bool enabled = true;
+static int8_t tx_dbm = 14;
+static uint32_t n_tx, n_fail, last_air_ms, last_len;
+static int last_err;
+static uint16_t seq;
+
+static bool try_pinout(const Pinout &p)
+{
+    mod = new Module(hal, p.nss, p.dio1, p.rst, p.busy);
+    radio = new SX1262(mod);
+    int st = radio->begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNCWORD, tx_dbm, LORA_PREAMBLE, LORA_TCXO_V);
+    printf("I lora: %s begin() = %d\n", p.name, st);
+    if (st != RADIOLIB_ERR_NONE) { delete radio; delete mod; radio = nullptr; mod = nullptr; return false; }
+    radio->setRfSwitchPins(p.rxen, RADIOLIB_NC);
+    radio->setDio2AsRfSwitch(true);
+    radio->setCRC(true);
+    found = &p;
+    return true;
+}
+
+static uint16_t tenths(float ms)
+{
+    if (ms < 0) return 0xFFFF;
+    float v = ms * 10.0f + 0.5f;
+    return v > 65534 ? 65534 : (uint16_t)v;
+}
+
+static void put16(uint8_t *b, uint16_t v) { b[0] = v & 0xFF; b[1] = v >> 8; }
+
+// The drones' Wi-Fi: which station has the drone's address, and its signal.
+static void wifi_of(const char *ip, bool *joined, int8_t *rssi)
+{
+    *joined = false; *rssi = 0;
+    if (!ip[0]) return;
+    wifi_sta_list_t sl;
+    if (esp_wifi_ap_get_sta_list(&sl) != ESP_OK || sl.num == 0) return;
+    esp_netif_pair_mac_ip_t pairs[ESP_WIFI_MAX_CONN_NUM];
+    memset(pairs, 0, sizeof pairs);
+    for (int i = 0; i < sl.num; i++) memcpy(pairs[i].mac, sl.sta[i].mac, 6);
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (!ap || esp_netif_dhcps_get_clients_by_mac(ap, sl.num, pairs) != ESP_OK) return;
+    ip4_addr_t want;
+    if (!ip4addr_aton(ip, &want)) return;
+    for (int i = 0; i < sl.num; i++)
+        if (pairs[i].ip.addr == want.addr) { *joined = true; *rssi = sl.sta[i].rssi; return; }
+}
+
+static size_t build(uint8_t *b)
+{
+    b[0] = 0xCA; b[1] = 1; put16(b + 2, seq++);
+    b[4] = (zpub_streaming() ? 1 : 0) | (timesync_real() ? 2 : 0);
+    int n = zpub_peer_count();
+    b[5] = n;
+    uint8_t *d = b + 6;
+    for (int i = 0; i < n; i++, d += 12) {
+        const char *name = zpub_peer_name(i);
+        while (*name && (*name < '0' || *name > '9')) name++;
+        d[0] = (uint8_t)atoi(name);
+        bool joined; int8_t rssi;
+        wifi_of(zpub_peer_ip(i), &joined, &rssi);
+        zpub_link_t l;
+        bool fresh = zpub_link(i, &l);
+        bool dly = fresh && l.has_delay && l.delay_p50_ms >= 0;
+        d[1] = (joined ? 1 : 0) | (zpub_peer_up(i) ? 2 : 0) | (fresh ? 4 : 0) | (dly ? 8 : 0);
+        d[2] = (uint8_t)rssi;
+        d[3] = fresh ? (uint8_t)(l.rate_hz > 255 ? 255 : l.rate_hz + 0.5f) : 0;
+        put16(d + 4, dly ? tenths(l.delay_p50_ms) : 0xFFFF);
+        put16(d + 6, dly ? tenths(l.delay_p99_ms) : 0xFFFF);
+        put16(d + 8, dly ? tenths(l.delay_max_ms) : 0xFFFF);
+        uint16_t since = 0xFFFF;
+        if (fresh && l.since_last_ms >= 0) since = l.since_last_ms > 65534 ? 65534 : (uint16_t)l.since_last_ms;
+        put16(d + 10, since);
+    }
+    return 6 + 12 * n;
+}
+
+static void lora_task(void *)
+{
+    hal = new EspHal(7, 8, 9);
+    while (!found) {
+        for (const Pinout &p : pinouts) if (try_pinout(p)) break;
+        if (!found) { printf("I lora: SX1262 not found on either pinout, trying again in 5 s\n"); vTaskDelay(pdMS_TO_TICKS(5000)); }
+    }
+    printf("I lora: radio OK (%s), %.1f MHz SF%d, %d dBm\n", found->name, LORA_FREQ_MHZ, LORA_SF, tx_dbm);
+    uint8_t buf[6 + 12 * 4];
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(1000));
+        if (!enabled) continue;
+        size_t n = build(buf);
+        int64_t t0 = esp_timer_get_time();
+        int st = radio->transmit(buf, n);
+        last_air_ms = (esp_timer_get_time() - t0) / 1000;
+        last_len = n;
+        if (st == RADIOLIB_ERR_NONE) n_tx++; else { n_fail++; last_err = st; }
+    }
+}
+
+extern "C" void lora_start(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("lora", NVS_READONLY, &h) == ESP_OK) {
+        int8_t v; if (nvs_get_i8(h, "dbm", &v) == ESP_OK) tx_dbm = v;
+        uint8_t e; if (nvs_get_u8(h, "on", &e) == ESP_OK) enabled = e;
+        nvs_close(h);
+    }
+    xTaskCreatePinnedToCore(lora_task, "lora", 6144, NULL, 3, NULL, 0);
+}
+
+extern "C" void lora_status(void)
+{
+    printf(" lora=%s tx=%lu fail=%lu err=%d air=%lums len=%lu dbm=%d", !found ? "none" : enabled ? "on" : "off",
+           (unsigned long)n_tx, (unsigned long)n_fail, last_err, (unsigned long)last_air_ms, (unsigned long)last_len, tx_dbm);
+}
+
+static void save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("lora", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i8(h, "dbm", tx_dbm); nvs_set_u8(h, "on", enabled);
+    nvs_commit(h); nvs_close(h);
+}
+
+// Console: "lora on|off", "lora dbm N" (2-22; India 865-867 MHz allows up to 1 W ERP)
+extern "C" bool lora_command(char *cmd, char *rest)
+{
+    if (strcmp(cmd, "lora")) return false;
+    if (rest && !strcmp(rest, "on")) enabled = true;
+    else if (rest && !strcmp(rest, "off")) enabled = false;
+    else if (rest && !strncmp(rest, "dbm ", 4)) {
+        int v = atoi(rest + 4);
+        if (v < 2 || v > 22) { printf("I usage: lora dbm 2-22\n"); return true; }
+        tx_dbm = v;
+        if (radio) radio->setOutputPower(tx_dbm);
+    } else if (rest) { printf("I usage: lora on|off|dbm N\n"); return true; }
+    save();
+    lora_status(); printf("\n");
+    return true;
+}
