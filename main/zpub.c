@@ -1,0 +1,416 @@
+// Payload pose -> every drone Pi directly, with zenoh-pico.
+//
+// * One zenoh client session per Pi, over UDP: no Pi relays for another, nothing is resent.
+// * The Pis are found by name (drone1.local ...) with mDNS, so a new DHCP address after an
+//   ESP restart does not matter. A name is looked up again when a station joins, when its
+//   sends keep failing, and every 30 s; a changed address re-opens that Pi's session.
+// * Newest wins: the pose loop writes into one slot per Pi; each Pi has its own sender task.
+//   If a Pi's sender is still busy when the next pose is ready, the old pose in the slot is
+//   replaced (counted as "replaced"), so a slow Pi never gets a queue of stale poses from here
+//   and never holds up the others. Publisher: best effort, express (no batching), real time.
+//   (Below this, lwIP and the Wi-Fi driver still queue a few frames; the Pi subscriber must
+//   keep only the last pose and drop poses older than an age limit - needs synced clocks.)
+// * header.stamp = Unix time when the ESP clock is set (see timesync.c), else ESP uptime.
+//
+// Message: ROS 2 nav_msgs/Odometry, CDR little endian, key "payload/vehicle/odom".
+// Test source for now: a synthetic pose at pub_hz; pose.covariance[0] = sequence number.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_timer.h"
+#include "esp_netif.h"
+#include "nvs.h"
+#include "mdns.h"
+#include "esp_mac.h"
+#include "zenoh-pico.h"
+#include "zpub.h"
+#include "timesync.h"
+
+#define MAX_PEERS 4
+#define KEYEXPR "payload/vehicle/odom"
+#define MSG_MAX 1024
+
+typedef struct {
+    char name[24];                 // mDNS host name without .local
+    char ip[16];                   // current address ("" = not found)
+    z_owned_session_t sess;
+    z_owned_publisher_t pub;
+    volatile bool up;
+    SemaphoreHandle_t lock;        // guards sess/pub (sender vs manager)
+    // newest-wins slot
+    uint8_t slot[MSG_MAX];
+    size_t slot_len;
+    volatile bool slot_full;
+    SemaphoreHandle_t slot_lock;
+    TaskHandle_t sender;
+    // counters
+    volatile uint32_t sent, fails, replaced, consec_fail, reopen;
+    volatile int last_err;
+    volatile uint32_t put_us_max;
+    // what this Pi reports it receives: <name>/localization/payload_link (castor_interfaces/PayloadLink)
+    z_owned_subscriber_t sub;
+    bool has_sub;
+    zpub_link_t link;
+} peer_t;
+
+static peer_t P[MAX_PEERS];
+static int n_peers;
+static volatile bool pub_on;        // stream running now (worked out by update_pub)
+// "pub on" (default, kept over reboots): the stream starts by itself at power-up and runs
+// whoever is on castor-wifi, the deploy laptop included. "pub off" stops it (later also a
+// LoRa command from the app, e.g. for a deploy). "pub auto" (optional) = on except while a
+// laptop listed by "deployers" is connected; never paused while the FC is armed (fc_armed is
+// set by the FC MAVLink reader once it exists).
+enum { MODE_OFF, MODE_ON, MODE_AUTO };
+static volatile int pub_mode = MODE_ON;
+static volatile bool fc_armed;
+#define MAX_DEPLOYERS 4
+static uint8_t dep_mac[MAX_DEPLOYERS][6];
+static int n_dep;
+static volatile uint32_t dep_here;  // bit i = deploy laptop i is connected
+static volatile int pub_hz = 70;
+static volatile uint32_t seq;
+static volatile bool kick;          // a station joined: look names up again soon
+
+// ---------- CDR writer ----------
+typedef struct { uint8_t *b; size_t n; } cdr_t;
+static void al(cdr_t *c, size_t a) { while ((c->n - 4) % a) c->b[c->n++] = 0; }
+static void u32(cdr_t *c, uint32_t v) { al(c, 4); memcpy(c->b + c->n, &v, 4); c->n += 4; }
+static void f64(cdr_t *c, double v) { al(c, 8); memcpy(c->b + c->n, &v, 8); c->n += 8; }
+static void str(cdr_t *c, const char *s) { uint32_t l = strlen(s) + 1; u32(c, l); memcpy(c->b + c->n, s, l); c->n += l; }
+
+static size_t odom_cdr(uint8_t *buf, int64_t t_us, uint32_t sq, const double p[3], const double q[4], const double v[3])
+{
+    cdr_t c = { buf, 0 };
+    buf[0] = 0x00; buf[1] = 0x01; buf[2] = 0; buf[3] = 0;   // CDR_LE
+    c.n = 4;
+    u32(&c, (uint32_t)(t_us / 1000000)); u32(&c, (uint32_t)(t_us % 1000000) * 1000);
+    str(&c, "payload_world");
+    str(&c, "payload");
+    for (int i = 0; i < 3; i++) f64(&c, p[i]);
+    for (int i = 0; i < 4; i++) f64(&c, q[i]);
+    for (int i = 0; i < 36; i++) f64(&c, i == 0 ? (double)sq : 0.0);
+    for (int i = 0; i < 3; i++) f64(&c, v[i]);
+    for (int i = 0; i < 3; i++) f64(&c, 0.0);
+    for (int i = 0; i < 36; i++) f64(&c, 0.0);
+    return c.n;
+}
+
+// ---------- settings ----------
+static void save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("zp", NVS_READWRITE, &h) != ESP_OK) return;
+    char all[MAX_PEERS * 24 + 4] = "";
+    for (int i = 0; i < n_peers; i++) { strcat(all, P[i].name); strcat(all, " "); }
+    nvs_set_str(h, "names", all);
+    nvs_set_i32(h, "hz", pub_hz);
+    nvs_set_i32(h, "mode", pub_mode);
+    nvs_set_blob(h, "dmac", dep_mac, n_dep * 6);
+    nvs_commit(h); nvs_close(h);
+}
+
+static void set_names(char *all)
+{
+    n_peers = 0;
+    for (char *t = strtok(all, " "); t && n_peers < MAX_PEERS; t = strtok(NULL, " ")) {
+        char *dot = strstr(t, ".local"); if (dot) *dot = 0;
+        snprintf(P[n_peers].name, sizeof P[0].name, "%s", t);
+        P[n_peers].ip[0] = 0;
+        n_peers++;
+    }
+}
+
+void zpub_load(void)
+{
+    char all[MAX_PEERS * 24 + 4] = "drone1 drone2 drone3";
+    nvs_handle_t h;
+    if (nvs_open("zp", NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof all; nvs_get_str(h, "names", all, &n);
+        int32_t v; if (nvs_get_i32(h, "hz", &v) == ESP_OK) pub_hz = v;
+        if (nvs_get_i32(h, "mode", &v) == ESP_OK) pub_mode = v;
+        size_t bl = sizeof dep_mac;
+        if (nvs_get_blob(h, "dmac", dep_mac, &bl) == ESP_OK) n_dep = bl / 6;
+        else n_dep = -1;
+        nvs_close(h);
+    } else n_dep = -1;
+    if (n_dep < 0) n_dep = 0;
+    set_names(all);
+}
+
+static void update_pub(const char *why)
+{
+    bool on = pub_mode == MODE_ON || (pub_mode == MODE_AUTO && (dep_here == 0 || fc_armed));
+    if (on != pub_on) {
+        pub_on = on;
+        if (on) kick = true;
+        printf("I pose stream %s (%s)\n", on ? "ON" : "PAUSED", why);
+    }
+}
+
+void zpub_set_fc_armed(bool armed) { fc_armed = armed; update_pub(armed ? "FC armed" : "FC disarmed"); }
+
+void zpub_station_event(const uint8_t mac[6], bool joined)
+{
+    if (joined) kick = true;
+    for (int i = 0; i < n_dep; i++) {
+        if (memcmp(mac, dep_mac[i], 6)) continue;
+        if (joined) dep_here |= 1u << i; else dep_here &= ~(1u << i);
+        update_pub(joined ? "deploy laptop joined" : "deploy laptop left");
+    }
+}
+
+
+// ---------- sessions ----------
+static void close_peer(peer_t *p)
+{
+    xSemaphoreTake(p->lock, portMAX_DELAY);
+    if (p->up) {
+        p->up = false;
+        if (p->has_sub) { z_drop(z_move(p->sub)); p->has_sub = false; }
+        z_drop(z_move(p->pub));
+        z_drop(z_move(p->sess));
+    }
+    xSemaphoreGive(p->lock);
+}
+
+// PayloadLink CDR_LE: 4 B header, then stamp sec/nsec, robot_id, 4 x float32, pad 4, uint64 received.
+static void on_link(z_loaned_sample_t *sample, void *ctx)
+{
+    peer_t *p = ctx;
+    uint8_t b[64];
+    z_bytes_reader_t r = z_bytes_get_reader(z_sample_payload(sample));
+    size_t n = z_bytes_reader_read(&r, b, sizeof b);
+    if (n < 44 || b[1] != 0x01) return;   // little-endian CDR only
+    zpub_link_t l;
+    memcpy(&l.robot_id, b + 4 + 8, 4);
+    memcpy(&l.rate_hz, b + 4 + 12, 4);
+    memcpy(&l.since_last_ms, b + 4 + 16, 4);
+    memcpy(&l.max_gap_ms, b + 4 + 20, 4);
+    memcpy(&l.stamp_age_ms, b + 4 + 24, 4);
+    memcpy(&l.received, b + 4 + 32, 8);
+    l.got_us = esp_timer_get_time();
+    p->link = l;
+}
+
+static void open_peer(peer_t *p)
+{
+    char loc[64];
+    snprintf(loc, sizeof loc, "udp/%s:7447", p->ip);
+    z_owned_config_t cfg;
+    z_config_default(&cfg);
+    zp_config_insert(z_loan_mut(cfg), Z_CONFIG_MODE_KEY, "client");
+    zp_config_insert(z_loan_mut(cfg), Z_CONFIG_CONNECT_KEY, loc);
+    int64_t t0 = esp_timer_get_time();
+    xSemaphoreTake(p->lock, portMAX_DELAY);
+    if (z_open(&p->sess, z_move(cfg), NULL) < 0) {
+        xSemaphoreGive(p->lock);
+        printf("Z %s %s: open failed\n", p->name, loc);
+        return;
+    }
+    z_view_keyexpr_t ke;
+    z_view_keyexpr_from_str_unchecked(&ke, KEYEXPR);
+    z_publisher_options_t o;
+    z_publisher_options_default(&o);
+    o.congestion_control = Z_CONGESTION_CONTROL_DROP;
+    o.is_express = true;
+    o.priority = Z_PRIORITY_REAL_TIME;
+    o.reliability = Z_RELIABILITY_BEST_EFFORT;
+    if (z_declare_publisher(z_loan(p->sess), &p->pub, z_loan(ke), &o) < 0) {
+        z_drop(z_move(p->sess));
+        xSemaphoreGive(p->lock);
+        printf("Z %s %s: publisher failed\n", p->name, loc);
+        return;
+    }
+    char lk[64];
+    snprintf(lk, sizeof lk, "%.23s/localization/payload_link", p->name);
+    z_view_keyexpr_t lke;
+    z_view_keyexpr_from_str_unchecked(&lke, lk);
+    z_owned_closure_sample_t cb;
+    z_closure(&cb, on_link, NULL, p);
+    p->has_sub = z_declare_subscriber(z_loan(p->sess), &p->sub, z_loan(lke), z_move(cb), NULL) == 0;
+    if (!p->has_sub) printf("Z %s: payload_link subscriber failed\n", p->name);
+    p->up = true; p->consec_fail = 0; p->reopen++;
+    xSemaphoreGive(p->lock);
+    printf("Z %s %s: open in %lld ms\n", p->name, loc, (esp_timer_get_time() - t0) / 1000);
+}
+
+static bool resolve(peer_t *p, char *ip_out)
+{
+    esp_ip4_addr_t a = { 0 };
+    if (mdns_query_a(p->name, 1500, &a) != ESP_OK || a.addr == 0) return false;
+    snprintf(ip_out, 16, IPSTR, IP2STR(&a));
+    return true;
+}
+
+// Looks the names up and keeps one session per Pi on the right address.
+static void manager_task(void *arg)
+{
+    int64_t last_full = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!pub_on) {
+            for (int i = 0; i < n_peers; i++) close_peer(&P[i]);
+            continue;
+        }
+        int64_t now = esp_timer_get_time();
+        bool all = kick || now - last_full > 30000000;
+        if (all) { kick = false; last_full = now; }
+        for (int i = 0; i < n_peers; i++) {
+            peer_t *p = &P[i];
+            bool need = all || !p->up || p->consec_fail > 70;   // ~1 s of failed sends
+            if (!need) continue;
+            char ip[16];
+            if (!resolve(p, ip)) {
+                if (!p->up) printf("Z %s.local: not found\n", p->name);
+                continue;
+            }
+            if (strcmp(ip, p->ip) || !p->up || p->consec_fail > 70) {
+                if (p->up && strcmp(ip, p->ip)) printf("Z %s.local moved %s -> %s\n", p->name, p->ip, ip);
+                close_peer(p);
+                strcpy(p->ip, ip);
+                open_peer(p);
+            }
+        }
+    }
+}
+
+// One per Pi: sends whatever is newest in its slot.
+static void sender_task(void *arg)
+{
+    peer_t *p = arg;
+    uint8_t *buf = malloc(MSG_MAX);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(p->slot_lock, portMAX_DELAY);
+        if (!p->slot_full) { xSemaphoreGive(p->slot_lock); continue; }
+        size_t n = p->slot_len;
+        memcpy(buf, p->slot, n);
+        p->slot_full = false;
+        xSemaphoreGive(p->slot_lock);
+
+        xSemaphoreTake(p->lock, portMAX_DELAY);
+        if (!p->up) { xSemaphoreGive(p->lock); p->fails++; continue; }
+        z_owned_bytes_t pl;
+        z_bytes_copy_from_buf(&pl, buf, n);
+        int64_t a = esp_timer_get_time();
+        z_result_t r = z_publisher_put(z_loan(p->pub), z_move(pl), NULL);
+        uint32_t d = esp_timer_get_time() - a;
+        xSemaphoreGive(p->lock);
+        if (d > p->put_us_max) p->put_us_max = d;
+        if (r < 0) { p->fails++; p->consec_fail++; p->last_err = r; }
+        else { p->sent++; p->consec_fail = 0; }
+    }
+}
+
+static void pose_task(void *arg)
+{
+    static uint8_t buf[MSG_MAX];
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        int period = 1000 / (pub_hz > 0 ? pub_hz : 1);
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(period));
+        if (!pub_on) continue;
+        int64_t t = timesync_valid() ? timesync_unix_us() : esp_timer_get_time();
+        double s = esp_timer_get_time() / 1e6;
+        double pos[3] = { 2.0 * __builtin_sin(s * 0.5), 2.0 * __builtin_cos(s * 0.5), 1.5 };
+        double q[4] = { 0, 0, __builtin_sin(s * 0.25), __builtin_cos(s * 0.25) };
+        double v[3] = { __builtin_cos(s * 0.5), -__builtin_sin(s * 0.5), 0 };
+        size_t n = odom_cdr(buf, t, seq, pos, q, v);
+        for (int i = 0; i < n_peers; i++) {
+            peer_t *p = &P[i];
+            if (!p->up) continue;
+            xSemaphoreTake(p->slot_lock, portMAX_DELAY);
+            if (p->slot_full) p->replaced++;          // the older pose was never sent: newest wins
+            memcpy(p->slot, buf, n); p->slot_len = n; p->slot_full = true;
+            xSemaphoreGive(p->slot_lock);
+            xTaskNotifyGive(p->sender);
+        }
+        seq++;
+    }
+}
+
+void zpub_start(void)
+{
+    mdns_init();
+    mdns_hostname_set("castor-payload");
+    for (int i = 0; i < MAX_PEERS; i++) {
+        P[i].lock = xSemaphoreCreateMutex();
+        P[i].slot_lock = xSemaphoreCreateMutex();
+        char nm[12]; snprintf(nm, sizeof nm, "zsend%d", i);
+        xTaskCreatePinnedToCore(sender_task, nm, 6144, &P[i], 13, &P[i].sender, 1);
+    }
+    xTaskCreatePinnedToCore(pose_task, "zpose", 4096, NULL, 12, NULL, 1);
+    xTaskCreatePinnedToCore(manager_task, "zmgr", 6144, NULL, 6, NULL, 0);
+    update_pub("start");
+}
+
+// Newest report from Pi i, if it came in the last 3 s (for the status line and the LoRa uplink).
+bool zpub_link(int i, zpub_link_t *out)
+{
+    if (i < 0 || i >= n_peers || P[i].link.got_us == 0 || esp_timer_get_time() - P[i].link.got_us > 3000000) return false;
+    *out = P[i].link;
+    return true;
+}
+
+int zpub_peer_count(void) { return n_peers; }
+const char *zpub_peer_name(int i) { return i >= 0 && i < n_peers ? P[i].name : ""; }
+
+void zpub_status(void)
+{
+    static const char *mn[] = { "off", "on", "auto" };
+    printf(" pub=%d mode=%s deploy=%s armed=%d hz=%d seq=%lu", pub_on, mn[pub_mode], dep_here ? "yes" : "no", fc_armed, pub_hz, (unsigned long)seq);
+    for (int i = 0; i < n_peers; i++) {
+        peer_t *p = &P[i];
+        printf(" [%s %s %s sent=%lu fail=%lu repl=%lu reopen=%lu err=%d putmax=%lu]", p->name, p->ip[0] ? p->ip : "-",
+               p->up ? "up" : "down", (unsigned long)p->sent, (unsigned long)p->fails, (unsigned long)p->replaced,
+               (unsigned long)p->reopen, p->last_err, (unsigned long)p->put_us_max);
+        p->put_us_max = 0;
+        zpub_link_t l;
+        if (zpub_link(i, &l)) printf(" [%s link rx=%.0fHz last=%.0fms gap=%.0fms age=%.0fms total=%llu]", p->name, l.rate_hz,
+                                     l.since_last_ms, l.max_gap_ms, l.stamp_age_ms, (unsigned long long)l.received);
+        else printf(" [%s link none]", p->name);
+    }
+}
+
+// Console: "names drone1 drone2 drone3", "pub on|off", "hz N"
+bool zpub_command(char *cmd, char *rest)
+{
+    if (!strcmp(cmd, "names")) {
+        if (pub_on) { printf("I pub off first\n"); return true; }
+        set_names(rest ? rest : (char *)"");
+        save(); printf("I %d names saved\n", n_peers); return true;
+    }
+    if (!strcmp(cmd, "pub")) {
+        if (rest && !strcmp(rest, "on")) pub_mode = MODE_ON;
+        else if (rest && !strcmp(rest, "off")) pub_mode = MODE_OFF;
+        else if (rest && !strcmp(rest, "auto")) pub_mode = MODE_AUTO;
+        else { printf("I usage: pub on|off|auto\n"); return true; }
+        save(); update_pub("console");
+        printf("I pub mode %s, stream %s\n", rest, pub_on ? "on" : "paused"); return true;
+    }
+    if (!strcmp(cmd, "deployers")) {   // "deployers aa:bb:cc:dd:ee:ff ..." (none = list)
+        if (rest) {
+            n_dep = 0;
+            for (char *t = strtok(rest, " "); t && n_dep < MAX_DEPLOYERS; t = strtok(NULL, " ")) {
+                unsigned m[6];
+                if (sscanf(t, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) continue;
+                for (int k = 0; k < 6; k++) dep_mac[n_dep][k] = m[k];
+                n_dep++;
+            }
+            dep_here = 0; save(); update_pub("deployers changed");
+        }
+        for (int i = 0; i < n_dep; i++) printf("I deployer " MACSTR "%s\n", MAC2STR(dep_mac[i]), (dep_here >> i) & 1 ? " (here)" : "");
+        return true;
+    }
+    if (!strcmp(cmd, "hz")) {
+        int v = rest ? atoi(rest) : 0;
+        if (v >= 1 && v <= 200) { pub_hz = v; save(); }
+        printf("I hz %d\n", pub_hz); return true;
+    }
+    return false;
+}

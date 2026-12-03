@@ -1,0 +1,5 @@
+build/
+managed_components/
+components/zenohpico/zenoh-pico/
+sdkconfig.old
+__pycache__/
