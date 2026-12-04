@@ -1,27 +1,41 @@
-// LoRa uplink to the ground station: once a second, the status of every drone's pose link.
+// LoRa link to the ground station: once a second, the status of every drone's pose link and RAPTOR state;
+// in between it listens for the app's RAPTOR switches.
 //
 // Radio (must match the ground receiver): 866.0 MHz, SF7, BW 125 kHz, CR 4/5, sync word 0x12,
 // preamble 8, CRC on. Wio-SX1262: TCXO 1.8 V on DIO3, DIO2 = RF switch, RXEN high while receiving.
 // Both kit versions are tried (B2B connector, pin header).
 //
-// Frame v1, little endian (the app's swarmgcs/lora.py decodes it):
+// Status frame v2 (payload -> ground), little endian (the app's swarmgcs/lora.py decodes it):
 //   0  u8  0xCA            magic
-//   1  u8  1               version
+//   1  u8  2               version (v1 had no bytes 6-8 and 12 bytes per drone)
 //   2  u16 seq
 //   4  u8  flags           bit0 poses going out (last 0.5 s), bit1 ESP time is real (laptop/GPS),
 //                          bit2 flight controller heard, bit3 test pose instead of the FC,
 //                          bit4 stream switched on, bit5 FC armed, bit6 ESP time from GPS
-//   5  u8  n               drones that follow, 12 bytes each:
+//   5  u8  n               drones that follow
+//   6  u8  RAPTOR switches the ESP is passing on to the drones (bit 0 = drone 1)
+//   7  u8  bit0 the app's switch frames are fresh (heard in the last 3 s; else nothing is passed on)
+//   8  u8  sequence number of the last switch frame heard
+//   9  n x 16 bytes:
 //      0 u8  drone number  (digits of its name: drone2 -> 2)
 //      1 u8  flags         bit0 on castor-wifi, bit1 stream session open, bit2 link report fresh,
-//                          bit3 delay figures valid
+//                          bit3 delay figures valid, bit4 RAPTOR report fresh
 //      2 i8  Wi-Fi RSSI of the drone at the ESP [dBm], 0 if not on castor-wifi
 //      3 u8  poses received in the last second (from the drone's report)
 //      4 u16 delay median [0.1 ms]   (this second's poses, 0xFFFF = none)
 //      6 u16 delay p99    [0.1 ms]
 //      8 u16 delay max    [0.1 ms]
 //     10 u16 time since the drone's newest pose [ms], 0xFFFF = none
-// Nothing is received yet; commands from the app (stream on/off) come later.
+//     12 u8  RAPTOR state  (castor_interfaces/RaptorState: 0 off, 1 refused, 2 engaging, 3 flying,
+//                          4 returning, 5 leaving, 6 aborted)
+//     13 u8  RAPTOR reason (RaptorState REASON_*)
+//     14 u8  laps of the 8 (255 = 255 or more)
+//     15 u8  0
+//
+// Switch frame (ground -> payload), sent by the app right after each status frame, while this side
+// listens (it listens all the time it is not sending):
+//   0  u8  0xCB   1 u8 1 (version)   2 u8 seq   3 u8 RAPTOR switches (bit 0 = drone 1)
+// It goes on to the drones as /team/raptor (zpub.c) while such frames keep coming.
 
 #include <string.h>
 #include <stdio.h>
@@ -65,6 +79,8 @@ static int8_t tx_dbm = 14;
 static uint32_t n_tx, n_fail, last_air_ms, last_len;
 static int last_err;
 static uint16_t seq;
+static uint32_t n_rx, n_rx_bad;
+static float last_rssi, last_snr;
 
 static bool try_pinout(const Pinout &p)
 {
@@ -109,13 +125,18 @@ static void wifi_of(const char *ip, bool *joined, int8_t *rssi)
 
 static size_t build(uint8_t *b)
 {
-    b[0] = 0xCA; b[1] = 1; put16(b + 2, seq++);
+    b[0] = 0xCA; b[1] = 2; put16(b + 2, seq++);
     b[4] = (zpub_streaming() ? 1 : 0) | (timesync_real() ? 2 : 0) | (mavfc_heard() ? 4 : 0) | (zpub_test_source() ? 8 : 0) |
            (zpub_enabled() ? 16 : 0) | (mavfc_armed() ? 32 : 0) | (timesync_from_gps() ? 64 : 0);
     int n = zpub_peer_count();
     b[5] = n;
-    uint8_t *d = b + 6;
-    for (int i = 0; i < n; i++, d += 12) {
+    uint8_t mask, sq;
+    bool fwd = zpub_raptor_forwarding(&mask, &sq);
+    b[6] = fwd ? mask : 0;
+    b[7] = fwd ? 1 : 0;
+    b[8] = sq;
+    uint8_t *d = b + 9;
+    for (int i = 0; i < n; i++, d += 16) {
         const char *name = zpub_peer_name(i);
         while (*name && (*name < '0' || *name > '9')) name++;
         d[0] = (uint8_t)atoi(name);
@@ -124,7 +145,9 @@ static size_t build(uint8_t *b)
         zpub_link_t l;
         bool fresh = zpub_link(i, &l);
         bool dly = fresh && l.has_delay && l.delay_p50_ms >= 0;
-        d[1] = (joined ? 1 : 0) | (zpub_peer_up(i) ? 2 : 0) | (fresh ? 4 : 0) | (dly ? 8 : 0);
+        zpub_raptor_t r;
+        bool rf = zpub_raptor(i, &r);
+        d[1] = (joined ? 1 : 0) | (zpub_peer_up(i) ? 2 : 0) | (fresh ? 4 : 0) | (dly ? 8 : 0) | (rf ? 16 : 0);
         d[2] = (uint8_t)rssi;
         d[3] = fresh ? (uint8_t)(l.rate_hz > 255 ? 255 : l.rate_hz + 0.5f) : 0;
         put16(d + 4, dly ? tenths(l.delay_p50_ms) : 0xFFFF);
@@ -133,8 +156,25 @@ static size_t build(uint8_t *b)
         uint16_t since = 0xFFFF;
         if (fresh && l.since_last_ms >= 0) since = l.since_last_ms > 65534 ? 65534 : (uint16_t)l.since_last_ms;
         put16(d + 10, since);
+        d[12] = rf ? r.state : 0;
+        d[13] = rf ? r.reason : 0;
+        d[14] = rf ? (uint8_t)(r.laps > 255 ? 255 : r.laps) : 0;
+        d[15] = 0;
     }
-    return 6 + 12 * n;
+    return 9 + 16 * n;
+}
+
+// A frame heard while listening: the app's switch frame, or anything else (counted, ignored).
+static void received(void)
+{
+    uint8_t b[64];
+    size_t n = radio->getPacketLength();
+    int st = radio->readData(b, n > sizeof b ? sizeof b : n);
+    if (st != RADIOLIB_ERR_NONE || n != 4 || b[0] != 0xCB || b[1] != 1) { n_rx_bad++; return; }
+    n_rx++;
+    last_rssi = radio->getRSSI();
+    last_snr = radio->getSNR();
+    zpub_raptor_switch(b[3], b[2]);
 }
 
 static void lora_task(void *)
@@ -145,10 +185,19 @@ static void lora_task(void *)
         if (!found) { printf("I lora: SX1262 not found on either pinout, trying again in 5 s\n"); vTaskDelay(pdMS_TO_TICKS(5000)); }
     }
     printf("I lora: radio OK (%s), %.1f MHz SF%d, %d dBm\n", found->name, LORA_FREQ_MHZ, LORA_SF, tx_dbm);
-    uint8_t buf[6 + 12 * 4];
-    TickType_t last = xTaskGetTickCount();
+    uint8_t buf[9 + 16 * 4];
+    int64_t next = esp_timer_get_time();
+    radio->startReceive();
     for (;;) {
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(1000));
+        // Listen until the next status frame is due (the app answers each one at once).
+        while (esp_timer_get_time() < next) {
+            if (radio->getIrqFlags() & RADIOLIB_SX126X_IRQ_RX_DONE) {
+                received();
+                radio->startReceive();
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        next += 1000000;
         if (!enabled) continue;
         size_t n = build(buf);
         int64_t t0 = esp_timer_get_time();
@@ -156,6 +205,7 @@ static void lora_task(void *)
         last_air_ms = (esp_timer_get_time() - t0) / 1000;
         last_len = n;
         if (st == RADIOLIB_ERR_NONE) n_tx++; else { n_fail++; last_err = st; }
+        radio->startReceive();
     }
 }
 
@@ -172,8 +222,9 @@ extern "C" void lora_start(void)
 
 extern "C" void lora_status(void)
 {
-    printf(" lora=%s tx=%lu fail=%lu err=%d air=%lums len=%lu dbm=%d", !found ? "none" : enabled ? "on" : "off",
-           (unsigned long)n_tx, (unsigned long)n_fail, last_err, (unsigned long)last_air_ms, (unsigned long)last_len, tx_dbm);
+    printf(" lora=%s tx=%lu fail=%lu err=%d air=%lums len=%lu dbm=%d rx=%lu bad=%lu rssi=%.0f snr=%.1f", !found ? "none" : enabled ? "on" : "off",
+           (unsigned long)n_tx, (unsigned long)n_fail, last_err, (unsigned long)last_air_ms, (unsigned long)last_len, tx_dbm,
+           (unsigned long)n_rx, (unsigned long)n_rx_bad, last_rssi, last_snr);
 }
 
 static void save(void)
