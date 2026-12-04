@@ -11,7 +11,7 @@
 //   on the shared clock. LOCAL_POSITION_NED only comes once the FC's EKF has an origin (GPS), so
 //   without GPS (indoors) nothing is published: the drones then see the pose as stale.
 // * HEARTBEAT: armed state (zpub_set_fc_armed). SYSTEM_TIME with GPS time sets the ESP clock
-//   (the drones' time server) when it is more than 20 ms off.
+//   (the drones' time server) once, then only when it is more than 1 s off (see case 2).
 // Only the messages above are checked (CRC with their crc_extra); everything else is skipped.
 
 #include <stdio.h>
@@ -139,9 +139,15 @@ static void handle(uint32_t id, const uint8_t *pl, int64_t now)
         n_time++;
         fc.unix_us = u;
         if (u > 1700000000ULL * 1000000) {   // the FC has GPS time
+            // Set the clock from GPS once, then leave it alone unless it is more than 1 s off. Every
+            // step moves the pose stamps under the drones, whose clocks follow this one over NTP but
+            // only slowly (systemd-timesyncd slews offsets under ~0.4 s over minutes): re-stepping on
+            // 20 ms, as before, left them tens to hundreds of ms off, and the pose delays they
+            // measure came out negative or far too large (outdoor test 2026-12-04). The drones need
+            // to agree with this clock, not with UTC to the millisecond; the crystal drifts ~0.1 s/h.
             int64_t off = (int64_t)u - timesync_unix_us();
             static int64_t last_set;
-            if ((!timesync_from_gps() || llabs(off) > 20000) && now - last_set > 10000000) {
+            if ((!timesync_from_gps() || llabs(off) > 1000000) && now - last_set > 10000000) {
                 timesync_set_unix_us((int64_t)u, "GPS ");
                 last_set = now;
                 printf("I time set from the FC's GPS, step %.3f s\n", off / 1e6);
