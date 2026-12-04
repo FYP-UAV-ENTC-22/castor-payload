@@ -16,7 +16,8 @@ Status 2026-12-03. Hardware: XIAO ESP32-S3 (B8:1F:3F:D7:D3:34) + Wio-SX1262, USB
 Stream mode `pub on` (default, saved): starts at power-up and runs with the laptop connected too. `pub off` stops it (later: LoRa command from the app before a deploy). `pub auto` + `deployers MAC...` exists (pause while a listed laptop is connected) but is unused.
 
 | Flight controller | main/mavfc.c | UART1 921600, GPIO43 TX -> FC RX1, GPIO44 RX <- FC TX1 (ArduCopter SERIAL1, MAVLink2). Asks for ATTITUDE_QUATERNION + LOCAL_POSITION_NED at 70 Hz (SET_MESSAGE_INTERVAL, repeated while slower), GLOBAL_POSITION_INT 5 Hz, SYSTEM_TIME 1 Hz; each local position with a fresh attitude -> one Odometry (frame odom/base_link, ENU/FLU, twist in body frame, like the drones' vehicle_interface). No local position without a GPS origin, so nothing is published indoors. GPS time sets the ESP clock; heartbeat gives armed. Console `fc`, `fc raw`, `fc param NAME`, `fc set NAME VALUE`, `fc reboot` (disarmed only), `fc baud N`, `src fc|test`. |
-| LoRa status uplink | main/lora_link.cpp | RadioLib 7.8 (IDF component), Wio-SX1262 found on either kit pinout. Once a second a 42-byte status frame v1 (per drone: on Wi-Fi, session, report, Wi-Fi RSSI, poses/s, delay median/p99/max, time since last pose) at 866.0 MHz SF7 BW125 CR4/5 sync 0x12, 14 dBm, ~94 ms on air. Decoded by castor-dashboard `gcs/swarmgcs/lora.py` (Control page), received by `firmware/lora_ground`. Console `lora on|off|dbm N`. |
+| LoRa link | main/lora_link.cpp | RadioLib 7.8 (IDF component), Wio-SX1262 found on either kit pinout, 866.0 MHz SF7 BW125 CR4/5 sync 0x12, 14 dBm. Once a second a status frame v2 (9 + 16 bytes per drone: on Wi-Fi, session, report, Wi-Fi RSSI, poses/s, delay median/p99/max, time since last pose, RAPTOR state/reason/laps; header: the RAPTOR switches being passed on and the last switch frame's number). Listens the rest of the time for the app's 4-byte switch frame (`CB 01 seq mask`), which the app sends right after each status frame. Decoded by castor-dashboard `gcs/swarmgcs/lora.py` (Control page), received by `firmware/lora_ground`. Console `lora on|off|dbm N`. |
+| RAPTOR switch | main/zpub.c | The app's switch mask (bit 0 = drone 1) goes to every drone as `/team/raptor` (castor_interfaces/TeamCommand, command `figure8`, robot_ids = drones switched on) twice a second, only while switch frames keep arriving (3 s); the drones' castor-main `raptor8` node flies the 8. Each drone's `droneN/system/raptor` (RaptorState) is read back and sent in the status frame. Console `raptor MASK` = as if the app sent it (bench test, lasts 3 s). Needs `pub on` (the sessions are the pose stream's). |
 
 ## Console (tools/esp.py SECS COMMAND; only one process may open the port)
 
@@ -25,6 +26,7 @@ Stream mode `pub on` (default, saved): starts at power-up and runs with the lapt
     ~/lora_esp32_rx/.venv/bin/python tools/esp.py 2 pub on|off
     ~/lora_esp32_rx/.venv/bin/python tools/esp.py 2 hz 70
     ~/lora_esp32_rx/.venv/bin/python tools/esp.py 2 names drone1 drone2 drone3   # pub off first
+    ~/lora_esp32_rx/.venv/bin/python tools/esp.py 2 raptor 0x1                   # bench: drone 1's RAPTOR switch on for 3 s
 
 Build / flash: `. ~/esp/esp-idf/export.sh && idf.py build && idf.py -p /dev/ttyACM0 flash` (ESP-IDF v5.5.6). Drones rejoin about 25 s after a flash; their addresses may change (mDNS handles it).
 
