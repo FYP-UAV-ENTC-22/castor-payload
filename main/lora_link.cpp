@@ -19,7 +19,10 @@
 //   9  n x 16 bytes:
 //      0 u8  drone number  (digits of its name: drone2 -> 2)
 //      1 u8  flags         bit0 on castor-wifi, bit1 stream session open, bit2 link report fresh,
-//                          bit3 delay figures valid, bit4 RAPTOR report fresh
+//                          bit3 delay figures valid, bit4 RAPTOR report fresh,
+//                          bit5 the drone's clock is behind the ESP's (its delays came out
+//                          negative: sent as none; usually for a minute after the ESP's
+//                          clock stepped)
 //      2 i8  Wi-Fi RSSI of the drone at the ESP [dBm], 0 if not on castor-wifi
 //      3 u8  poses received in the last second (from the drone's report)
 //      4 u16 delay median [0.1 ms]   (this second's poses, 0xFFFF = none)
@@ -144,10 +147,20 @@ static size_t build(uint8_t *b)
         wifi_of(zpub_peer_ip(i), &joined, &rssi);
         zpub_link_t l;
         bool fresh = zpub_link(i, &l);
-        bool dly = fresh && l.has_delay && l.delay_p50_ms >= 0;
+        // The Pi sends -1 for "no poses this second". A median a little below 0 is clock jitter (shown as
+        // 0); below -2 ms the drone's clock is behind this one.
+        bool poses = fresh && l.has_delay && l.delay_p50_ms != -1.f;
+        bool behind = poses && l.delay_p50_ms < -2.f;
+        bool dly = poses && !behind;
+        if (dly) {
+            if (l.delay_p50_ms < 0) l.delay_p50_ms = 0;
+            if (l.delay_p99_ms < 0) l.delay_p99_ms = 0;
+            if (l.delay_max_ms < 0) l.delay_max_ms = 0;
+        }
         zpub_raptor_t r;
         bool rf = zpub_raptor(i, &r);
-        d[1] = (joined ? 1 : 0) | (zpub_peer_up(i) ? 2 : 0) | (fresh ? 4 : 0) | (dly ? 8 : 0) | (rf ? 16 : 0);
+        d[1] = (joined ? 1 : 0) | (zpub_peer_up(i) ? 2 : 0) | (fresh ? 4 : 0) | (dly ? 8 : 0) |
+               (rf ? 16 : 0) | (behind ? 32 : 0);
         d[2] = (uint8_t)rssi;
         d[3] = fresh ? (uint8_t)(l.rate_hz > 255 ? 255 : l.rate_hz + 0.5f) : 0;
         put16(d + 4, dly ? tenths(l.delay_p50_ms) : 0xFFFF);
