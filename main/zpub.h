@@ -19,6 +19,16 @@ typedef struct {
     int64_t got_us;   // ESP time it arrived
 } zpub_link_t;
 bool zpub_link(int i, zpub_link_t *out);
+typedef struct {
+    uint32_t robot_id;
+    uint8_t state, reason;   // castor_interfaces/RaptorState values
+    uint16_t laps;
+    int64_t got_us;
+} zpub_raptor_t;
+bool zpub_raptor(int i, zpub_raptor_t *out);
+// The app's RAPTOR switches (bit 0 = drone 1) as they came over LoRa, with the app's sequence number.
+void zpub_raptor_switch(uint8_t mask, uint8_t seq);
+bool zpub_raptor_forwarding(uint8_t *mask, uint8_t *seq);   // false: nothing from the app for 3 s
 int zpub_peer_count(void);
 const char *zpub_peer_name(int i);
 const char *zpub_peer_ip(int i);
