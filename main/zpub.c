@@ -32,6 +32,8 @@
 
 #define MAX_PEERS 4
 #define KEYEXPR "payload/vehicle/odom"
+#define RAPTOR_KEY "team/raptor"          // ROS /team/raptor (castor_interfaces/TeamCommand)
+#define RAPTOR_FRESH_US 3000000           // forward the app's switches only while they keep coming
 #define MSG_MAX 1024
 
 typedef struct {
@@ -55,6 +57,12 @@ typedef struct {
     z_owned_subscriber_t sub;
     bool has_sub;
     zpub_link_t link;
+    // the app's RAPTOR switch out (team/raptor) and this Pi's RAPTOR state back (<name>/system/raptor)
+    z_owned_publisher_t rpub;
+    bool has_rpub;
+    z_owned_subscriber_t rsub;
+    bool has_rsub;
+    zpub_raptor_t raptor;
 } peer_t;
 
 static peer_t P[MAX_PEERS];
@@ -180,6 +188,8 @@ static void close_peer(peer_t *p)
     if (p->up) {
         p->up = false;
         if (p->has_sub) { z_drop(z_move(p->sub)); p->has_sub = false; }
+        if (p->has_rsub) { z_drop(z_move(p->rsub)); p->has_rsub = false; }
+        if (p->has_rpub) { z_drop(z_move(p->rpub)); p->has_rpub = false; }
         z_drop(z_move(p->pub));
         z_drop(z_move(p->sess));
     }
@@ -210,6 +220,29 @@ static void on_link(z_loaned_sample_t *sample, void *ctx)
     }
     l.got_us = esp_timer_get_time();
     p->link = l;
+}
+
+// RaptorState CDR_LE: 4 B header, stamp sec/nsec, frame_id (u32 length + bytes), align 4, robot_id u32,
+// state u8, reason u8, laps u16, text.
+static void on_raptor(z_loaned_sample_t *sample, void *ctx)
+{
+    peer_t *p = ctx;
+    uint8_t b[160];
+    z_bytes_reader_t r = z_bytes_get_reader(z_sample_payload(sample));
+    size_t n = z_bytes_reader_read(&r, b, sizeof b);
+    if (n < 4 + 12 || b[1] != 0x01) return;
+    uint32_t flen;
+    memcpy(&flen, b + 4 + 8, 4);
+    size_t o = 4 + 12 + flen;                 // past frame_id
+    o = 4 + ((o - 4 + 3) & ~(size_t)3);       // align 4 (relative to the data after the header)
+    if (flen > 64 || o + 8 > n) return;
+    zpub_raptor_t x;
+    memcpy(&x.robot_id, b + o, 4);
+    x.state = b[o + 4];
+    x.reason = b[o + 5];
+    memcpy(&x.laps, b + o + 6, 2);
+    x.got_us = esp_timer_get_time();
+    p->raptor = x;
 }
 
 static void open_peer(peer_t *p)
@@ -249,6 +282,23 @@ static void open_peer(peer_t *p)
     z_closure(&cb, on_link, NULL, p);
     p->has_sub = z_declare_subscriber(z_loan(p->sess), &p->sub, z_loan(lke), z_move(cb), NULL) == 0;
     if (!p->has_sub) printf("Z %s: payload_link subscriber failed\n", p->name);
+    z_view_keyexpr_t rke;
+    z_view_keyexpr_from_str_unchecked(&rke, RAPTOR_KEY);
+    z_publisher_options_t ro;
+    z_publisher_options_default(&ro);
+    ro.congestion_control = Z_CONGESTION_CONTROL_DROP;
+    ro.is_express = true;
+    ro.reliability = Z_RELIABILITY_BEST_EFFORT;   // repeated twice a second anyway
+    p->has_rpub = z_declare_publisher(z_loan(p->sess), &p->rpub, z_loan(rke), &ro) == 0;
+    if (!p->has_rpub) printf("Z %s: team/raptor publisher failed\n", p->name);
+    char sk[64];
+    snprintf(sk, sizeof sk, "%.23s/system/raptor", p->name);
+    z_view_keyexpr_t ske;
+    z_view_keyexpr_from_str_unchecked(&ske, sk);
+    z_owned_closure_sample_t rcb;
+    z_closure(&rcb, on_raptor, NULL, p);
+    p->has_rsub = z_declare_subscriber(z_loan(p->sess), &p->rsub, z_loan(ske), z_move(rcb), NULL) == 0;
+    if (!p->has_rsub) printf("Z %s: system/raptor subscriber failed\n", p->name);
     p->up = true; p->consec_fail = 0; p->reopen++;
     xSemaphoreGive(p->lock);
     printf("Z %s %s: open in %lld ms\n", p->name, loc, (esp_timer_get_time() - t0) / 1000);
@@ -363,6 +413,72 @@ static void pose_task(void *arg)
     }
 }
 
+// ---------- the app's RAPTOR switch ----------
+// The app sends every drone's switch over LoRa after each status frame (lora_link.cpp). Here it goes on to
+// every drone as /team/raptor, TeamCommand "figure8" with robot_ids = the drones switched on, twice a second,
+// but only while the app's frames keep arriving: if LoRa goes quiet, the drones stop hearing it and, after
+// their own timeout, fly back to the centre of the 8 and leave RAPTOR (castor-main raptor8).
+static volatile uint8_t raptor_mask, raptor_seq;
+static volatile int64_t raptor_at_us;
+static volatile uint32_t raptor_sent, raptor_fail;
+
+void zpub_raptor_switch(uint8_t mask, uint8_t sq)
+{
+    raptor_mask = mask; raptor_seq = sq;
+    raptor_at_us = esp_timer_get_time();
+}
+
+bool zpub_raptor_forwarding(uint8_t *mask, uint8_t *sq)
+{
+    *mask = raptor_mask; *sq = raptor_seq;
+    return raptor_at_us && esp_timer_get_time() - raptor_at_us < RAPTOR_FRESH_US;
+}
+
+static size_t teamcmd_cdr(uint8_t *buf, uint8_t mask)
+{
+    cdr_t c = { buf, 0 };
+    buf[0] = 0x00; buf[1] = 0x01; buf[2] = 0; buf[3] = 0;   // CDR_LE
+    c.n = 4;
+    int64_t t = timesync_valid() ? timesync_unix_us() : esp_timer_get_time();
+    u32(&c, (uint32_t)(t / 1000000)); u32(&c, (uint32_t)(t % 1000000) * 1000);
+    str(&c, "figure8");
+    uint32_t ids[8], k = 0;
+    for (int i = 0; i < 8; i++) if (mask >> i & 1) ids[k++] = i + 1;   // bit 0 = drone 1
+    u32(&c, k);
+    for (uint32_t i = 0; i < k; i++) u32(&c, ids[i]);
+    return c.n;
+}
+
+static void raptor_task(void *arg)
+{
+    uint8_t buf[64];
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
+        uint8_t mask, sq;
+        if (!zpub_raptor_forwarding(&mask, &sq)) continue;
+        size_t n = teamcmd_cdr(buf, mask);
+        for (int i = 0; i < n_peers; i++) {
+            peer_t *p = &P[i];
+            xSemaphoreTake(p->lock, portMAX_DELAY);
+            if (p->up && p->has_rpub) {
+                z_owned_bytes_t pl;
+                z_bytes_copy_from_buf(&pl, buf, n);
+                if (z_publisher_put(z_loan(p->rpub), z_move(pl), NULL) < 0) raptor_fail++; else raptor_sent++;
+            }
+            xSemaphoreGive(p->lock);
+        }
+    }
+}
+
+// Newest RAPTOR state from Pi i, if it came in the last 1.5 s (the Pi sends it at 5 Hz).
+bool zpub_raptor(int i, zpub_raptor_t *out)
+{
+    if (i < 0 || i >= n_peers || P[i].raptor.got_us == 0 || esp_timer_get_time() - P[i].raptor.got_us > 1500000) return false;
+    *out = P[i].raptor;
+    return true;
+}
+
 void zpub_start(void)
 {
     mdns_init();
@@ -375,6 +491,7 @@ void zpub_start(void)
     }
     xTaskCreatePinnedToCore(pose_task, "zpose", 4096, NULL, 12, NULL, 1);
     xTaskCreatePinnedToCore(manager_task, "zmgr", 6144, NULL, 6, NULL, 0);
+    xTaskCreatePinnedToCore(raptor_task, "zraptor", 4096, NULL, 7, NULL, 0);
     update_pub("start");
 }
 
@@ -409,10 +526,16 @@ void zpub_status(void)
                                      l.rate_hz, l.since_last_ms, l.max_gap_ms, l.stamp_age_ms, l.delay_p50_ms, l.delay_p99_ms,
                                      l.delay_max_ms, (unsigned long long)l.received);
         else printf(" [%s link none]", p->name);
+        zpub_raptor_t x;
+        if (zpub_raptor(i, &x)) printf(" [%s raptor state=%u reason=%u laps=%u]", p->name, x.state, x.reason, x.laps);
     }
+    uint8_t m, sq;
+    bool f = zpub_raptor_forwarding(&m, &sq);
+    printf(" raptor_switch=%s mask=0x%02x seq=%u sent=%lu fail=%lu", f ? "fresh" : "stale", m, sq,
+           (unsigned long)raptor_sent, (unsigned long)raptor_fail);
 }
 
-// Console: "names drone1 drone2 drone3", "pub on|off", "hz N"
+// Console: "names drone1 drone2 drone3", "pub on|off", "hz N", "raptor MASK"
 bool zpub_command(char *cmd, char *rest)
 {
     if (!strcmp(cmd, "names")) {
@@ -446,6 +569,11 @@ bool zpub_command(char *cmd, char *rest)
         if (rest && !strcmp(rest, "test")) src_test = true;
         else if (rest && !strcmp(rest, "fc")) src_test = false;
         save(); printf("I pose source: %s\n", src_test ? "test pose" : "flight controller"); return true;
+    }
+    if (!strcmp(cmd, "raptor")) {   // "raptor MASK": as if the app had sent it now (bench test; lasts 3 s)
+        if (!rest) { printf("I usage: raptor MASK (bit 0 = drone 1; 0 = all off)\n"); return true; }
+        zpub_raptor_switch((uint8_t)strtol(rest, NULL, 0), 0);
+        printf("I raptor switches 0x%02x for 3 s\n", raptor_mask); return true;
     }
     if (!strcmp(cmd, "hz")) {
         int v = rest ? atoi(rest) : 0;
