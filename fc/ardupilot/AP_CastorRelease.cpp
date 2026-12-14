@@ -58,6 +58,13 @@ const AP_Param::GroupInfo AP_CastorRelease::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("PULSE", 6, AP_CastorRelease, _pulse_ms, 300),
 
+    // @Param: SAFE_CH
+    // @DisplayName: Rig release safety RC channel
+    // @Description: RC channel for rig safety switch. When RC is valid and this channel is not high, rig release is blocked from both RC and MAVLink. When RC is lost, MAVLink may still release rig. 0: disabled.
+    // @Range: 0 16
+    // @User: Standard
+    AP_GROUPINFO("SAFE_CH", 7, AP_CastorRelease, _safe_chan, 7),
+
     AP_GROUPEND
 };
 
@@ -72,6 +79,23 @@ bool AP_CastorRelease::pin_ok(uint8_t pin) const
     // the pin must exist and its servo output must be set to GPIO, or ArduPilot may drive PWM on it
     return hal.gpio->valid_pin(pin) &&
            (!hal.gpio->pin_to_servo_channel(pin, servo_ch) || SRV_Channels::is_GPIO(servo_ch));
+}
+
+bool AP_CastorRelease::rig_safety_allows() const
+{
+    const int8_t ch = _safe_chan;
+    if (ch < 1 || ch > NUM_RC_CHANNELS) {
+        return true;    // safety switch disabled
+    }
+    if (!rc().has_valid_input()) {
+        return true;    // RC lost: dashboard may still release rig (RC triggers blocked in update())
+    }
+    const RC_Channel *c = rc().channel(ch - 1);
+    if (c == nullptr) {
+        return false;
+    }
+    const uint16_t pwm = c->get_radio_in();
+    return pwm > RLS_HIGH_PWM && pwm <= 2200;
 }
 
 void AP_CastorRelease::update()
@@ -159,7 +183,11 @@ bool AP_CastorRelease::fire(Target t, Source src)
         return false;
     }
     if (_st[i].fired) {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "RLS: %s by %s refused, already fired this boot", NAME[i], by);
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "RLS: %s by %s refused, already fired", NAME[i], by);
+        return false;
+    }
+    if (t == Target::RIG && !rig_safety_allows()) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "RLS: rig by %s refused, safety low", by);
         return false;
     }
     _st[i].fired = true;

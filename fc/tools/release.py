@@ -40,4 +40,4 @@ while True:
         print(time.strftime("%H:%M:%S"), "FC:", msg.text, flush=True)
     elif msg.get_type() == 'RC_CHANNELS' and time.time() - last > 0.5:
         last = time.time()
-        print(time.strftime("%H:%M:%S"), f"RC ch8={msg.chan8_raw} ch9={msg.chan9_raw} rssi={msg.rssi} n={msg.chancount}", flush=True)
+        print(time.strftime("%H:%M:%S"), f"RC ch7(safe)={msg.chan7_raw} ch8(rig)={msg.chan8_raw} ch9(pld)={msg.chan9_raw} rssi={msg.rssi} n={msg.chancount}", flush=True)

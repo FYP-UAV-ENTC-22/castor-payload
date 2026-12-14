@@ -131,13 +131,19 @@ Fires the rig's solenoid latches: RIG (three cable latches) on M5 / GPIO 54, PAY
 latch) on M6 / GPIO 55. Design and wiring: castor-dev-docs
 `knowledge/hardware/payload-release-electronics.md`.
 
-- Triggers: RC switch low -> high on `RLS_RIG_CH` (8) / `RLS_PLD_CH` (9), only with valid RC and
+- Triggers: RC switch low -> high on `RLS_RIG_CH` (8, SH) / `RLS_PLD_CH` (9, SB), only with valid RC and
   only after the switch was seen low; or `MAV_CMD_USER_1`, param1 1 = rig, 2 = payload.
+- RIG safety switch: `RLS_SAFE_CH` (7, SF). When RC is valid and SF is low (`<= 1700 us`), RIG release is
+  refused from both RC and MAVLink. When RC is lost (X8R failsafe **No pulses**), MAVLink may still release
+  RIG. Does not gate PAYLOAD.
 - One fixed pulse of `RLS_PULSE` ms (300; 50-2000), once per target per boot. `RLS_ENABLE`
   defaults to 0 (everything refused).
 - `SERVO5..8_FUNCTION` must be -1 (GPIO), or the module refuses to fire.
 - Bench 2026-12-14, meter on the pads, nothing connected: refused with `RLS_ENABLE` 0; M5 and M6
-  pulse from MAVLink; a second command refused. RC path not tested yet (X8R not bound).
+  pulse from MAVLink; a second command refused. X8R bound (Taranis Plus D16, failsafe No pulses,
+  SBUS -> R2) and all 6 RC + safety rules verified (SF down blocks RIG from SH and MAVLink; SF down
+  allows SB payload; SF up allows SH rig once; switch high at boot and across RC loss does nothing;
+  RC lost allows MAVLink RIG release).
 
 ## tools/
 

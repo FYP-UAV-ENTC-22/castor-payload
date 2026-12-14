@@ -6,6 +6,9 @@
    - RC fires only on a switch move from low to high, with valid RC input, after the switch was
      seen low with valid RC input. A switch high at boot or when RC returns does nothing.
    - nothing fires from RC while RC input is not valid (failsafe)
+   - optional RIG safety switch (RLS_SAFE_CH): when RC input is valid and this channel is not high,
+     RIG release is refused from both RC and MAVLink; when RC is lost, MAVLink may still release RIG.
+     Does not gate PAYLOAD.
    - each target fires once per boot (the latch is reset by hand on the ground)
    - outputs are low at all other times
  */
@@ -42,11 +45,13 @@ private:
     enum class Source : uint8_t { RC, MAVLINK };
     bool fire(Target t, Source s);
     bool pin_ok(uint8_t pin) const;
+    bool rig_safety_allows() const;
 
     AP_Int8  _enable;
     AP_Int8  _chan[2];
     AP_Int8  _pin[2];
     AP_Int16 _pulse_ms;
+    AP_Int8  _safe_chan;
 
     struct {
         bool fired;          // fired since boot
