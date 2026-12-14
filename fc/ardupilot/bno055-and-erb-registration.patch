@@ -1,0 +1,94 @@
+diff --git a/libraries/AP_Compass/AP_Compass.cpp b/libraries/AP_Compass/AP_Compass.cpp
+index 695e139772..2c097c42c5 100644
+--- a/libraries/AP_Compass/AP_Compass.cpp
++++ b/libraries/AP_Compass/AP_Compass.cpp
+@@ -30,6 +30,7 @@
+ #include "AP_Compass_LSM9DS1.h"
+ #include "AP_Compass_LIS3MDL.h"
+ #include "AP_Compass_AK09916.h"
++#include "AP_Compass_BNO055.h"
+ #include "AP_Compass_QMC5883L.h"
+ #if AP_COMPASS_DRONECAN_ENABLED
+ #include "AP_Compass_DroneCAN.h"
+@@ -1152,6 +1153,28 @@ void Compass::_probe_external_i2c_compasses(void)
+ #endif
+ #endif  // AP_COMPASS_QMC5883L_ENABLED
+ 
++#if AP_COMPASS_BNO055_ENABLED
++    // BNO055 in MAGONLY mode, external i2c bus. Both the datasheet default
++    // address (0x29, COM3 high) and the common breakout address (0x28,
++    // COM3/ADR low) are probed.
++    FOREACH_I2C_EXTERNAL(i) {
++        ADD_BACKEND(DRIVER_BNO055, AP_Compass_BNO055::probe(GET_I2C_DEVICE(i, HAL_COMPASS_BNO055_I2C_ADDR),
++                    true, ROTATION_NONE));
++        ADD_BACKEND(DRIVER_BNO055, AP_Compass_BNO055::probe(GET_I2C_DEVICE(i, HAL_COMPASS_BNO055_I2C_ADDR2),
++                    true, ROTATION_NONE));
++    }
++
++    // internal i2c bus
++#if !defined(HAL_SKIP_AUTO_INTERNAL_I2C_PROBE)
++    FOREACH_I2C_INTERNAL(i) {
++        ADD_BACKEND(DRIVER_BNO055, AP_Compass_BNO055::probe(GET_I2C_DEVICE(i, HAL_COMPASS_BNO055_I2C_ADDR),
++                    all_external, ROTATION_NONE));
++        ADD_BACKEND(DRIVER_BNO055, AP_Compass_BNO055::probe(GET_I2C_DEVICE(i, HAL_COMPASS_BNO055_I2C_ADDR2),
++                    all_external, ROTATION_NONE));
++    }
++#endif
++#endif  // AP_COMPASS_BNO055_ENABLED
++
+ #if AP_COMPASS_QMC5883P_ENABLED
+     //external i2c bus
+     FOREACH_I2C_EXTERNAL(i) {
+diff --git a/libraries/AP_Compass/AP_Compass.h b/libraries/AP_Compass/AP_Compass.h
+index 75e8e46984..b5013f0454 100644
+--- a/libraries/AP_Compass/AP_Compass.h
++++ b/libraries/AP_Compass/AP_Compass.h
+@@ -502,6 +502,9 @@ private:
+ #if AP_COMPASS_IIS2MDC_ENABLED
+         DRIVER_IIS2MDC  =22,
+ #endif
++#if AP_COMPASS_BNO055_ENABLED
++        DRIVER_BNO055   =23,
++#endif
+ };
+ 
+     bool _driver_enabled(enum DriverType driver_type);
+diff --git a/libraries/AP_Compass/AP_Compass_Backend.h b/libraries/AP_Compass/AP_Compass_Backend.h
+index 954b399972..420194f999 100644
+--- a/libraries/AP_Compass/AP_Compass_Backend.h
++++ b/libraries/AP_Compass/AP_Compass_Backend.h
+@@ -76,6 +76,7 @@ public:
+     	DEVTYPE_QMC5883P = 0x16,
+         DEVTYPE_BMM350 = 0x17,
+         DEVTYPE_IIS2MDC = 0x18,
++        DEVTYPE_BNO055 = 0x19,
+     };
+ 
+ #if AP_COMPASS_MSP_ENABLED
+diff --git a/libraries/AP_Compass/AP_Compass_config.h b/libraries/AP_Compass/AP_Compass_config.h
+index 7462f2e75a..062d2341a5 100644
+--- a/libraries/AP_Compass/AP_Compass_config.h
++++ b/libraries/AP_Compass/AP_Compass_config.h
+@@ -128,6 +128,10 @@
+ #define AP_COMPASS_QMC5883P_ENABLED AP_COMPASS_I2C_BACKEND_DEFAULT_ENABLED && (BOARD_FLASH_SIZE > 1024)
+ #endif
+ 
++#ifndef AP_COMPASS_BNO055_ENABLED
++#define AP_COMPASS_BNO055_ENABLED AP_COMPASS_I2C_BACKEND_DEFAULT_ENABLED
++#endif
++
+ #ifndef AP_COMPASS_QMC5883L_ENABLED
+ #define AP_COMPASS_QMC5883L_ENABLED AP_COMPASS_I2C_BACKEND_DEFAULT_ENABLED
+ #endif
+diff --git a/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat b/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat
+index f4f12ed84f..de317957cd 100644
+--- a/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat
++++ b/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat
+@@ -162,3 +162,7 @@ define HAL_FRAME_TYPE_DEFAULT 12
+ 
+ # save some flash
+ include ../include/minimize_fpv_osd.inc
++
++# Emlid Reach M+ RTK GNSS uses the ERB protocol. The GPS backends are
++# trimmed by default on this 1MB board, so ERB must be enabled explicitly.
++define AP_GPS_ERB_ENABLED 1
