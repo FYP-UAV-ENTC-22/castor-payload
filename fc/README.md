@@ -112,6 +112,9 @@ the fastest way to tell a radio fault from an FC-wiring fault.
     cd <ardupilot>                      # tag Copter-4.6.2
     cp .../fc/ardupilot/AP_Compass_BNO055.{cpp,h} libraries/AP_Compass/
     git apply .../fc/ardupilot/bno055-and-erb-registration.patch
+    mkdir libraries/AP_CastorRelease
+    cp .../fc/ardupilot/AP_CastorRelease.{cpp,h} libraries/AP_CastorRelease/
+    git apply .../fc/ardupilot/castor-release-registration.patch
     ./waf configure --board BlitzF745 && ./waf copter
     python Tools/scripts/uploader.py --port /dev/ttyACM0,/dev/ttyACM1 \
         build/BlitzF745/bin/arducopter.apj
@@ -122,6 +125,20 @@ The patch touches `AP_Compass.cpp` (probe), `AP_Compass.h` (`DRIVER_BNO055`),
 DRIVER numbers are the next free slots in 4.6.2 - check them again on a newer tag,
 since 4.6.2 added BMM350 and IIS2MDC which took 0x17/0x18 and 21/22.
 
+## Payload rig release (`AP_CastorRelease`, 2026-12-14)
+
+Fires the rig's solenoid latches: RIG (three cable latches) on M5 / GPIO 54, PAYLOAD (centre
+latch) on M6 / GPIO 55. Design and wiring: castor-dev-docs
+`knowledge/hardware/payload-release-electronics.md`.
+
+- Triggers: RC switch low -> high on `RLS_RIG_CH` (8) / `RLS_PLD_CH` (9), only with valid RC and
+  only after the switch was seen low; or `MAV_CMD_USER_1`, param1 1 = rig, 2 = payload.
+- One fixed pulse of `RLS_PULSE` ms (300; 50-2000), once per target per boot. `RLS_ENABLE`
+  defaults to 0 (everything refused).
+- `SERVO5..8_FUNCTION` must be -1 (GPIO), or the module refuses to fire.
+- Bench 2026-12-14, meter on the pads, nothing connected: refused with `RLS_ENABLE` 0; M5 and M6
+  pulse from MAVLink; a second command refused. RC path not tested yet (X8R not bound).
+
 ## tools/
 
 Run with a python that has pymavlink and pyserial.
@@ -130,7 +147,9 @@ Run with a python that has pymavlink and pyserial.
 |---|---|
 | `i2c_scan.py PORT` | Scan both FC I2C buses over MAVLink DEVICE_OP. DPS310 at bus1 0x76 is the control; BNO055 answers CHIP_ID 0xA0 at bus0 0x28 |
 | `verify_compass.py PORT` | Decode COMPASS_DEV_ID*, stream live field. Looks for devtype 0x19 |
-| `param_backup.py PORT OUT` | Dump all parameters to a file |
+| `param_backup.py PORT OUT` | Dump all parameters to a file (backups in `params/`) |
+| `compass_cal.py PORT [s]` | Onboard compass calibration; saves only on success |
+| `release.py PORT watch` / `fire rig\|payload` | Payload rig release: watch RC 8/9 and `RLS:` messages, or send the release command |
 | `sik/sik_read.py PORT...` | Dump settings from one or more radios |
 | `sik/sik_config.py PORT...` | Apply the ECC/MAVLINK settings |
 | `sik/sik_txpower.py PORT...` | Set TXPOWER |

@@ -1,0 +1,96 @@
+diff --git a/ArduCopter/Copter.cpp b/ArduCopter/Copter.cpp
+index 83e6acc18c..c924d0cb61 100644
+--- a/ArduCopter/Copter.cpp
++++ b/ArduCopter/Copter.cpp
+@@ -158,6 +158,9 @@ const AP_Scheduler::Task Copter::scheduler_tasks[] = {
+ #endif
+     SCHED_TASK(update_batt_compass,   10,    120, 15),
+     SCHED_TASK_CLASS(RC_Channels, (RC_Channels*)&copter.g2.rc_channels, read_aux_all,    10,  50,  18),
++#if AP_CASTOR_RELEASE_ENABLED
++    SCHED_TASK_CLASS(AP_CastorRelease, &copter.g2.castor_release, update,               50,  50,  19),
++#endif
+     SCHED_TASK(arm_motors_check,      10,     50, 21),
+ #if TOY_MODE_ENABLED
+     SCHED_TASK_CLASS(ToyMode,              &copter.g2.toy_mode,         update,          10,  50,  24),
+diff --git a/ArduCopter/Copter.h b/ArduCopter/Copter.h
+index 1a65381a2e..9d9ba7d259 100644
+--- a/ArduCopter/Copter.h
++++ b/ArduCopter/Copter.h
+@@ -71,6 +71,7 @@
+ #include <AC_PrecLand/AC_PrecLand_config.h>
+ #include <AP_OpticalFlow/AP_OpticalFlow.h>
+ #include <AP_Winch/AP_Winch_config.h>
++#include <AP_CastorRelease/AP_CastorRelease.h>
+ #include <AP_SurfaceDistance/AP_SurfaceDistance.h>
+ 
+ // Configuration
+diff --git a/ArduCopter/GCS_Mavlink.cpp b/ArduCopter/GCS_Mavlink.cpp
+index 6c2d169db8..6db5de3c61 100644
+--- a/ArduCopter/GCS_Mavlink.cpp
++++ b/ArduCopter/GCS_Mavlink.cpp
+@@ -759,6 +759,11 @@ MAV_RESULT GCS_MAVLINK_Copter::handle_command_int_packet(const mavlink_command_i
+ {
+     switch(packet.command) {
+ 
++#if AP_CASTOR_RELEASE_ENABLED
++    case MAV_CMD_USER_1:   // CASTOR rig release, param1: 1 = rig, 2 = payload
++        return copter.g2.castor_release.handle_command(packet);
++#endif
++
+     case MAV_CMD_CONDITION_YAW:
+         return handle_MAV_CMD_CONDITION_YAW(packet);
+ 
+diff --git a/ArduCopter/Parameters.cpp b/ArduCopter/Parameters.cpp
+index 8d31bc67c3..638cc577eb 100644
+--- a/ArduCopter/Parameters.cpp
++++ b/ArduCopter/Parameters.cpp
+@@ -1232,6 +1232,12 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
+     // @User: Advanced
+     AP_GROUPINFO("FS_EKF_FILT", 8, ParametersG2, fs_ekf_filt_hz, FS_EKF_FILT_DEFAULT),
+ 
++#if AP_CASTOR_RELEASE_ENABLED
++    // @Group: RLS_
++    // @Path: ../libraries/AP_CastorRelease/AP_CastorRelease.cpp
++    AP_SUBGROUPINFO(castor_release, "RLS_", 9, ParametersG2, AP_CastorRelease),
++#endif
++
+     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
+ 
+     AP_GROUPEND
+diff --git a/ArduCopter/Parameters.h b/ArduCopter/Parameters.h
+index 7ba292bc5f..d6e41dcae3 100644
+--- a/ArduCopter/Parameters.h
++++ b/ArduCopter/Parameters.h
+@@ -680,6 +680,11 @@ public:
+     AC_WeatherVane weathervane;
+ #endif
+ 
++#if AP_CASTOR_RELEASE_ENABLED
++    // CASTOR payload rig release (RLS_)
++    AP_CastorRelease castor_release;
++#endif
++
+     // payload place parameters
+     AP_Float pldp_thrust_placed_fraction;
+     AP_Float pldp_range_finder_maximum_m;
+diff --git a/ArduCopter/wscript b/ArduCopter/wscript
+index 08bec013e6..3d0acc7d04 100644
+--- a/ArduCopter/wscript
++++ b/ArduCopter/wscript
+@@ -22,6 +22,7 @@ def build(bld):
+             'AP_SmartRTL',
+             'AP_WheelEncoder',
+             'AP_Winch',
++            'AP_CastorRelease',
+             'AP_Follow',
+             'AP_LTM_Telem',
+             'AP_Devo_Telem',
+--- a/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat	2026-12-14 17:25:15.124209887 +0530
++++ b/libraries/AP_HAL_ChibiOS/hwdef/BlitzF745/hwdef.dat	2026-12-14 17:25:15.125209905 +0530
+@@ -166,3 +166,6 @@
+ # Emlid Reach M+ RTK GNSS uses the ERB protocol. The GPS backends are
+ # trimmed by default on this 1MB board, so ERB must be enabled explicitly.
+ define AP_GPS_ERB_ENABLED 1
++
++# CASTOR payload rig release (libraries/AP_CastorRelease)
++define AP_CASTOR_RELEASE_ENABLED 1
