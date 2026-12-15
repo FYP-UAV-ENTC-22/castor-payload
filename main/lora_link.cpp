@@ -35,6 +35,21 @@
 //     14 u8  laps of the 8 (255 = 255 or more)
 //     15 u8  0
 //
+// Status frame v3 (TEMPORARY, feat/flight-tests): v2, then
+//   9  u8  sequence number of the last flight-test command heard
+//  10  u16 datum id held (0 none)
+//  and 24 bytes a drone: v2's 16, then its flight test (castor_interfaces/FlightTestState, <name>/system/test):
+//     16 u8  state (0xFF = no report)   17 u8 reason
+//     18 u8  flags: bits 0-1 test, bit2 RAPTOR, bit3 report fresh, bit4 armed, bit5 map frame, bit6 settled
+//     19 u8  sequence number of the last command it took   20 u16 datum id it uses
+//     22 i8  height error [cm, clamped]   23 u8 height above its take-off point [0.1 m]
+//
+// Flight-test frames (ground -> payload, TEMPORARY, feat/flight-tests), in the same listening windows:
+//   0xCD  0 u8 0xCD  1 u8 1  2 u8 seq  3 u8 command (1 start, 2 hold, 3 land, 4 move, 5 abort)
+//         4 u8 drones (bit 0 = drone 1; 0 = all)  5 u8 start: test / move: direction (1 fwd, 2 back, 3 left, 4 right)
+//         6 u8 start: mode (0 Offboard, 1 RAPTOR)  7 u8 start: hover s / move: distance [0.1 m]       -> /team/test
+//   0xCE  0 u8 0xCE  1 u8 1  2 u16 datum id  4 i32 lat [1e-7 deg]  8 i32 lon [1e-7 deg]  12 i32 alt [mm]  -> /team/datum
+//
 // Switch frame (ground -> payload), sent by the app right after each status frame, while this side
 // listens (it listens all the time it is not sending):
 //   0  u8  0xCB   1 u8 1 (version)   2 u8 seq   3 u8 RAPTOR switches (bit 0 = drone 1)
@@ -126,9 +141,12 @@ static void wifi_of(const char *ip, bool *joined, int8_t *rssi)
         if (pairs[i].ip.addr == want.addr) { *joined = true; *rssi = sl.sta[i].rssi; return; }
 }
 
+#define HEAD 12
+#define PER 24
+
 static size_t build(uint8_t *b)
 {
-    b[0] = 0xCA; b[1] = 2; put16(b + 2, seq++);
+    b[0] = 0xCA; b[1] = 3; put16(b + 2, seq++);
     b[4] = (zpub_streaming() ? 1 : 0) | (timesync_real() ? 2 : 0) | (mavfc_heard() ? 4 : 0) | (zpub_test_source() ? 8 : 0) |
            (zpub_enabled() ? 16 : 0) | (mavfc_armed() ? 32 : 0) | (timesync_from_gps() ? 64 : 0);
     int n = zpub_peer_count();
@@ -138,8 +156,10 @@ static size_t build(uint8_t *b)
     b[6] = fwd ? mask : 0;
     b[7] = fwd ? 1 : 0;
     b[8] = sq;
-    uint8_t *d = b + 9;
-    for (int i = 0; i < n; i++, d += 16) {
+    b[9] = zpub_test_seq();
+    put16(b + 10, zpub_datum_id());
+    uint8_t *d = b + HEAD;
+    for (int i = 0; i < n; i++, d += PER) {
         const char *name = zpub_peer_name(i);
         while (*name && (*name < '0' || *name > '9')) name++;
         d[0] = (uint8_t)atoi(name);
@@ -173,21 +193,44 @@ static size_t build(uint8_t *b)
         d[13] = rf ? r.reason : 0;
         d[14] = rf ? (uint8_t)(r.laps > 255 ? 255 : r.laps) : 0;
         d[15] = 0;
+        zpub_test_t t;
+        if (zpub_test(i, &t)) {
+            d[16] = t.state; d[17] = t.reason;
+            d[18] = (t.test & 3) | (t.mode ? 4 : 0) | 8 | (t.armed ? 16 : 0) | (t.map_ok ? 32 : 0) | (t.settled ? 64 : 0);
+            d[19] = t.seq_done;
+            put16(d + 20, t.datum_id);
+            int e = t.z_error_cm > 127 ? 127 : t.z_error_cm < -127 ? -127 : t.z_error_cm;
+            d[22] = (uint8_t)(int8_t)e;
+            float h = t.height * 10.0f + 0.5f;
+            d[23] = h < 0 ? 0 : h > 255 ? 255 : (uint8_t)h;
+        } else {
+            memset(d + 16, 0, 8);
+            d[16] = 0xFF;
+        }
     }
-    return 9 + 16 * n;
+    return HEAD + PER * n;
 }
 
-// A frame heard while listening: the app's switch frame, or anything else (counted, ignored).
+// A frame heard while listening: the app's switch frame, a flight-test command or the datum, or anything else
+// (counted, ignored).
 static void received(void)
 {
     uint8_t b[64];
     size_t n = radio->getPacketLength();
     int st = radio->readData(b, n > sizeof b ? sizeof b : n);
-    if (st != RADIOLIB_ERR_NONE || n != 4 || b[0] != 0xCB || b[1] != 1) { n_rx_bad++; return; }
+    bool ok = st == RADIOLIB_ERR_NONE && n >= 2 && b[1] == 1;
+    if (ok && n == 4 && b[0] == 0xCB) zpub_raptor_switch(b[3], b[2]);
+    else if (ok && n == 8 && b[0] == 0xCD) ok = zpub_test_command(b[2], b[3], b[4], b[5], b[6], b[7]);
+    else if (ok && n == 16 && b[0] == 0xCE) {
+        uint16_t id; int32_t lat, lon, alt;
+        memcpy(&id, b + 2, 2); memcpy(&lat, b + 4, 4); memcpy(&lon, b + 8, 4); memcpy(&alt, b + 12, 4);
+        ok = id != 0 && id != 0xFFFF && lat >= -900000000 && lat <= 900000000 && lon >= -1800000000 && lon <= 1800000000;
+        if (ok) zpub_datum_set(id, lat, lon, alt);
+    } else ok = false;
+    if (!ok) { n_rx_bad++; return; }
     n_rx++;
     last_rssi = radio->getRSSI();
     last_snr = radio->getSNR();
-    zpub_raptor_switch(b[3], b[2]);
 }
 
 static void lora_task(void *)
@@ -198,7 +241,7 @@ static void lora_task(void *)
         if (!found) { printf("I lora: SX1262 not found on either pinout, trying again in 5 s\n"); vTaskDelay(pdMS_TO_TICKS(5000)); }
     }
     printf("I lora: radio OK (%s), %.1f MHz SF%d, %d dBm\n", found->name, LORA_FREQ_MHZ, LORA_SF, tx_dbm);
-    uint8_t buf[9 + 16 * 4];
+    uint8_t buf[HEAD + PER * 4];
     int64_t next = esp_timer_get_time();
     radio->startReceive();
     for (;;) {

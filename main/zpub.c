@@ -34,6 +34,9 @@
 #define KEYEXPR "payload/vehicle/odom"
 #define RAPTOR_KEY "team/raptor"          // ROS /team/raptor (castor_interfaces/TeamCommand)
 #define RAPTOR_FRESH_US 3000000           // forward the app's switches only while they keep coming
+#define TEST_KEY "team/test"              // TEMPORARY (feat/flight-tests): /team/test, /team/datum (TeamCommand)
+#define DATUM_KEY "team/datum"
+#define TEST_REPEATS 4                    // a test command goes out 4 times, 0.5 s apart (the Pis ignore repeats)
 #define MSG_MAX 1024
 
 typedef struct {
@@ -63,6 +66,12 @@ typedef struct {
     z_owned_subscriber_t rsub;
     bool has_rsub;
     zpub_raptor_t raptor;
+    // flight tests (feat/flight-tests): team/test and team/datum out, <name>/system/test back
+    z_owned_publisher_t tpub, dpub;
+    bool has_tpub, has_dpub;
+    z_owned_subscriber_t tsub;
+    bool has_tsub;
+    zpub_test_t test;
 } peer_t;
 
 static peer_t P[MAX_PEERS];
@@ -190,6 +199,9 @@ static void close_peer(peer_t *p)
         if (p->has_sub) { z_drop(z_move(p->sub)); p->has_sub = false; }
         if (p->has_rsub) { z_drop(z_move(p->rsub)); p->has_rsub = false; }
         if (p->has_rpub) { z_drop(z_move(p->rpub)); p->has_rpub = false; }
+        if (p->has_tsub) { z_drop(z_move(p->tsub)); p->has_tsub = false; }
+        if (p->has_tpub) { z_drop(z_move(p->tpub)); p->has_tpub = false; }
+        if (p->has_dpub) { z_drop(z_move(p->dpub)); p->has_dpub = false; }
         z_drop(z_move(p->pub));
         z_drop(z_move(p->sess));
     }
@@ -243,6 +255,35 @@ static void on_raptor(z_loaned_sample_t *sample, void *ctx)
     memcpy(&x.laps, b + o + 6, 2);
     x.got_us = esp_timer_get_time();
     p->raptor = x;
+}
+
+// FlightTestState CDR_LE (feat/flight-tests): 4 B header, stamp, frame_id, align 4, robot_id u32, state u8,
+// reason u8, test u8, seq_done u8, datum_id u16, z_error_cm i16, team_index u32, mode u8, map_ok, armed, settled
+// (bool), applied u16, align 8, x y z yaw height f64, ...
+static void on_test(z_loaned_sample_t *sample, void *ctx)
+{
+    peer_t *p = ctx;
+    uint8_t b[192];
+    z_bytes_reader_t r = z_bytes_get_reader(z_sample_payload(sample));
+    size_t n = z_bytes_reader_read(&r, b, sizeof b);
+    if (n < 4 + 12 || b[1] != 0x01) return;
+    uint32_t flen;
+    memcpy(&flen, b + 4 + 8, 4);
+    if (flen > 64) return;
+    size_t o = 4 + 12 + flen;
+    o = 4 + ((o - 4 + 3) & ~(size_t)3);
+    size_t h = 4 + ((o + 22 - 4 + 7) & ~(size_t)7) + 32;   // height
+    if (h + 8 > n) return;
+    zpub_test_t x;
+    x.state = b[o + 4]; x.reason = b[o + 5]; x.test = b[o + 6]; x.seq_done = b[o + 7];
+    memcpy(&x.datum_id, b + o + 8, 2);
+    memcpy(&x.z_error_cm, b + o + 10, 2);
+    x.mode = b[o + 16]; x.map_ok = b[o + 17]; x.armed = b[o + 18]; x.settled = b[o + 19];
+    double height;
+    memcpy(&height, b + h, 8);
+    x.height = (float)height;
+    x.got_us = esp_timer_get_time();
+    p->test = x;
 }
 
 static void open_peer(peer_t *p)
@@ -299,6 +340,21 @@ static void open_peer(peer_t *p)
     z_closure(&rcb, on_raptor, NULL, p);
     p->has_rsub = z_declare_subscriber(z_loan(p->sess), &p->rsub, z_loan(ske), z_move(rcb), NULL) == 0;
     if (!p->has_rsub) printf("Z %s: system/raptor subscriber failed\n", p->name);
+    // flight tests (feat/flight-tests)
+    z_view_keyexpr_t tke, dke;
+    z_view_keyexpr_from_str_unchecked(&tke, TEST_KEY);
+    z_view_keyexpr_from_str_unchecked(&dke, DATUM_KEY);
+    p->has_tpub = z_declare_publisher(z_loan(p->sess), &p->tpub, z_loan(tke), &ro) == 0;
+    p->has_dpub = z_declare_publisher(z_loan(p->sess), &p->dpub, z_loan(dke), &ro) == 0;
+    if (!p->has_tpub || !p->has_dpub) printf("Z %s: team/test or team/datum publisher failed\n", p->name);
+    char tk[64];
+    snprintf(tk, sizeof tk, "%.23s/system/test", p->name);
+    z_view_keyexpr_t tske;
+    z_view_keyexpr_from_str_unchecked(&tske, tk);
+    z_owned_closure_sample_t tcb;
+    z_closure(&tcb, on_test, NULL, p);
+    p->has_tsub = z_declare_subscriber(z_loan(p->sess), &p->tsub, z_loan(tske), z_move(tcb), NULL) == 0;
+    if (!p->has_tsub) printf("Z %s: system/test subscriber failed\n", p->name);
     p->up = true; p->consec_fail = 0; p->reopen++;
     xSemaphoreGive(p->lock);
     printf("Z %s %s: open in %lld ms\n", p->name, loc, (esp_timer_get_time() - t0) / 1000);
@@ -434,20 +490,22 @@ bool zpub_raptor_forwarding(uint8_t *mask, uint8_t *sq)
     return raptor_at_us && esp_timer_get_time() - raptor_at_us < RAPTOR_FRESH_US;
 }
 
-static size_t teamcmd_cdr(uint8_t *buf, uint8_t mask)
+static size_t teamcmd_cdr_text(uint8_t *buf, const char *text, uint8_t mask)
 {
     cdr_t c = { buf, 0 };
     buf[0] = 0x00; buf[1] = 0x01; buf[2] = 0; buf[3] = 0;   // CDR_LE
     c.n = 4;
     int64_t t = timesync_valid() ? timesync_unix_us() : esp_timer_get_time();
     u32(&c, (uint32_t)(t / 1000000)); u32(&c, (uint32_t)(t % 1000000) * 1000);
-    str(&c, "figure8");
+    str(&c, text);
     uint32_t ids[8], k = 0;
     for (int i = 0; i < 8; i++) if (mask >> i & 1) ids[k++] = i + 1;   // bit 0 = drone 1
     u32(&c, k);
     for (uint32_t i = 0; i < k; i++) u32(&c, ids[i]);
     return c.n;
 }
+
+static size_t teamcmd_cdr(uint8_t *buf, uint8_t mask) { return teamcmd_cdr_text(buf, "figure8", mask); }
 
 static void raptor_task(void *arg)
 {
@@ -471,6 +529,116 @@ static void raptor_task(void *arg)
     }
 }
 
+// ---------- flight tests (TEMPORARY, feat/flight-tests) ----------
+// The app's 0xCD frame becomes /team/test, TeamCommand "test <seq> start <test> <mode> <hold_s>" /
+// "test <seq> move <fwd|back|left|right> <m>" / "test <seq> hold|land|abort", robot_ids = the drones in it
+// (castor-main castor_supervisor flight_test parses it). It goes out 4 times, 0.5 s apart, the first within 0.5 s; the
+// Pis take each sequence number once. The datum (0xCE) is kept in NVS and goes out once a second for good.
+static char test_text[64];
+static volatile uint8_t test_mask, test_seq_last;
+static volatile int test_left;                 // repeats still to send
+static volatile bool test_any;
+static volatile uint32_t test_sent, test_fail, datum_sent;
+static volatile uint16_t datum_id;
+static volatile int32_t datum_lat, datum_lon, datum_alt;
+static SemaphoreHandle_t test_lock;
+
+static void put_all(bool datum, const uint8_t *buf, size_t n)
+{
+    for (int i = 0; i < n_peers; i++) {
+        peer_t *p = &P[i];
+        xSemaphoreTake(p->lock, portMAX_DELAY);
+        bool has = datum ? p->has_dpub : p->has_tpub;
+        if (p->up && has) {
+            z_owned_bytes_t pl;
+            z_bytes_copy_from_buf(&pl, buf, n);
+            z_result_t r = z_publisher_put(datum ? z_loan(p->dpub) : z_loan(p->tpub), z_move(pl), NULL);
+            if (datum) datum_sent++;
+            else if (r < 0) test_fail++; else test_sent++;
+        }
+        xSemaphoreGive(p->lock);
+    }
+}
+
+bool zpub_test_command(uint8_t sq, uint8_t cmd, uint8_t mask, uint8_t a, uint8_t b, uint8_t c)
+{
+    static const char *cmds[] = { "", "start", "hold", "land", "move", "abort" };
+    static const char *dirs[] = { "", "fwd", "back", "left", "right" };
+    if (test_any && sq == test_seq_last) return true;     // the app sends each command 3 times
+    if (cmd < 1 || cmd > 5 || (cmd == 1 && (a < 1 || a > 2 || b > 1)) || (cmd == 4 && (a < 1 || a > 4))) return false;
+    char t[64];
+    if (cmd == 1) snprintf(t, sizeof t, "test %u start %u %u %u", sq, a, b, c);
+    else if (cmd == 4) snprintf(t, sizeof t, "test %u move %s %u.%u", sq, dirs[a], c / 10, c % 10);
+    else snprintf(t, sizeof t, "test %u %s", sq, cmds[cmd]);
+    xSemaphoreTake(test_lock, portMAX_DELAY);
+    strcpy(test_text, t);
+    test_mask = mask; test_seq_last = sq; test_any = true;
+    test_left = TEST_REPEATS;
+    xSemaphoreGive(test_lock);
+    printf("I flight test: %s (drones 0x%02x)\n", t, mask);
+    return true;
+}
+
+uint8_t zpub_test_seq(void) { return test_seq_last; }
+uint16_t zpub_datum_id(void) { return datum_id; }
+
+void zpub_datum_set(uint16_t id, int32_t lat, int32_t lon, int32_t alt)
+{
+    if (id == 0 || id == 0xFFFF) return;
+    bool changed = id != datum_id || lat != datum_lat || lon != datum_lon || alt != datum_alt;
+    datum_lat = lat; datum_lon = lon; datum_alt = alt; datum_id = id;
+    if (!changed) return;
+    printf("I datum %04x: %ld %ld %ld (1e-7 deg, 1e-7 deg, mm)\n", id, (long)lat, (long)lon, (long)alt);
+    nvs_handle_t h;
+    if (nvs_open("zp", NVS_READWRITE, &h) != ESP_OK) return;
+    int32_t v[4] = { id, lat, lon, alt };
+    nvs_set_blob(h, "datum", v, sizeof v);
+    nvs_commit(h); nvs_close(h);
+}
+
+static void datum_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("zp", NVS_READONLY, &h) != ESP_OK) return;
+    int32_t v[4]; size_t n = sizeof v;
+    if (nvs_get_blob(h, "datum", v, &n) == ESP_OK && n == sizeof v) {
+        datum_id = (uint16_t)v[0]; datum_lat = v[1]; datum_lon = v[2]; datum_alt = v[3];
+    }
+    nvs_close(h);
+}
+
+static void test_task(void *arg)
+{
+    uint8_t buf[160];
+    int tick = 0;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
+        char t[64]; uint8_t mask = 0; bool send = false;
+        xSemaphoreTake(test_lock, portMAX_DELAY);
+        if (test_left > 0) { test_left--; strcpy(t, test_text); mask = test_mask; send = true; }
+        xSemaphoreGive(test_lock);
+        if (send) put_all(false, buf, teamcmd_cdr_text(buf, t, mask));
+        if (++tick % 2 == 0 && datum_id) {
+            char d[80];
+            int32_t la = datum_lat, lo = datum_lon, al = datum_alt;
+            snprintf(d, sizeof d, "datum %04x %s%ld.%07ld %s%ld.%07ld %s%ld.%03ld", datum_id,
+                     la < 0 ? "-" : "", labs(la) / 10000000L, labs(la) % 10000000L,
+                     lo < 0 ? "-" : "", labs(lo) / 10000000L, labs(lo) % 10000000L,
+                     al < 0 ? "-" : "", labs(al) / 1000L, labs(al) % 1000L);
+            put_all(true, buf, teamcmd_cdr_text(buf, d, 0));
+        }
+    }
+}
+
+// Newest flight-test state from Pi i, if it came in the last 1.5 s (the Pi sends it at 10 Hz).
+bool zpub_test(int i, zpub_test_t *out)
+{
+    if (i < 0 || i >= n_peers || P[i].test.got_us == 0 || esp_timer_get_time() - P[i].test.got_us > 1500000) return false;
+    *out = P[i].test;
+    return true;
+}
+
 // Newest RAPTOR state from Pi i, if it came in the last 1.5 s (the Pi sends it at 5 Hz).
 bool zpub_raptor(int i, zpub_raptor_t *out)
 {
@@ -492,6 +660,9 @@ void zpub_start(void)
     xTaskCreatePinnedToCore(pose_task, "zpose", 4096, NULL, 12, NULL, 1);
     xTaskCreatePinnedToCore(manager_task, "zmgr", 6144, NULL, 6, NULL, 0);
     xTaskCreatePinnedToCore(raptor_task, "zraptor", 4096, NULL, 7, NULL, 0);
+    test_lock = xSemaphoreCreateMutex();
+    datum_load();
+    xTaskCreatePinnedToCore(test_task, "ztest", 4096, NULL, 7, NULL, 0);
     update_pub("start");
 }
 
@@ -533,6 +704,13 @@ void zpub_status(void)
     bool f = zpub_raptor_forwarding(&m, &sq);
     printf(" raptor_switch=%s mask=0x%02x seq=%u sent=%lu fail=%lu", f ? "fresh" : "stale", m, sq,
            (unsigned long)raptor_sent, (unsigned long)raptor_fail);
+    printf(" test_seq=%u sent=%lu fail=%lu datum=%04x sent=%lu", test_seq_last, (unsigned long)test_sent,
+           (unsigned long)test_fail, datum_id, (unsigned long)datum_sent);
+    for (int i = 0; i < n_peers; i++) {
+        zpub_test_t x;
+        if (zpub_test(i, &x)) printf(" [%s test %u state=%u reason=%u seq=%u datum=%04x h=%.2f dz=%dcm]", P[i].name, x.test,
+                                     x.state, x.reason, x.seq_done, x.datum_id, x.height, x.z_error_cm);
+    }
 }
 
 // Console: "names drone1 drone2 drone3", "pub on|off", "hz N", "raptor MASK"
@@ -574,6 +752,36 @@ bool zpub_command(char *cmd, char *rest)
         if (!rest) { printf("I usage: raptor MASK (bit 0 = drone 1; 0 = all off)\n"); return true; }
         zpub_raptor_switch((uint8_t)strtol(rest, NULL, 0), 0);
         printf("I raptor switches 0x%02x for 3 s\n", raptor_mask); return true;
+    }
+    // Bench (feat/flight-tests): "test start 1 0 10" | "test move fwd 5" | "test hold|land|abort", to every drone,
+    // as if the app had sent it; "datum" shows the datum, "datum clear" forgets it.
+    if (!strcmp(cmd, "test")) {
+        static uint8_t bench_seq = 200;
+        char w[8] = "", x[8] = ""; int a = 0, b = 0, c = 0; float m = 0;
+        if (!rest || sscanf(rest, "%7s", w) != 1) { printf("I usage: test start 1|2 0|1 HOLD_S | move fwd|back|left|right M | hold | land | abort\n"); return true; }
+        bool ok = false;
+        bench_seq++;
+        if (!strcmp(w, "start") && sscanf(rest, "%*s %d %d %d", &a, &b, &c) == 3) ok = zpub_test_command(bench_seq, 1, 0, a, b, c);
+        else if (!strcmp(w, "move") && sscanf(rest, "%*s %7s %f", x, &m) == 2) {
+            int d = !strcmp(x, "fwd") ? 1 : !strcmp(x, "back") ? 2 : !strcmp(x, "left") ? 3 : !strcmp(x, "right") ? 4 : 0;
+            ok = m > 0 && m <= 20 && zpub_test_command(bench_seq, 4, 0, d, 0, (uint8_t)(m * 10 + 0.5f));
+        }
+        else if (!strcmp(w, "hold")) ok = zpub_test_command(bench_seq, 2, 0, 0, 0, 0);
+        else if (!strcmp(w, "land")) ok = zpub_test_command(bench_seq, 3, 0, 0, 0, 0);
+        else if (!strcmp(w, "abort")) ok = zpub_test_command(bench_seq, 5, 0, 0, 0, 0);
+        if (!ok) printf("I test: not a valid command\n");
+        return true;
+    }
+    if (!strcmp(cmd, "datum")) {
+        if (rest && !strcmp(rest, "clear")) {
+            datum_id = 0;
+            nvs_handle_t h;
+            if (nvs_open("zp", NVS_READWRITE, &h) == ESP_OK) { nvs_erase_key(h, "datum"); nvs_commit(h); nvs_close(h); }
+        }
+        if (datum_id) printf("I datum %04x: %ld %ld %ld (1e-7 deg, 1e-7 deg, mm), sent %lu\n", datum_id, (long)datum_lat,
+                             (long)datum_lon, (long)datum_alt, (unsigned long)datum_sent);
+        else printf("I no datum\n");
+        return true;
     }
     if (!strcmp(cmd, "hz")) {
         int v = rest ? atoi(rest) : 0;

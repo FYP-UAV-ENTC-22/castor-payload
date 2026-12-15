@@ -29,6 +29,23 @@ bool zpub_raptor(int i, zpub_raptor_t *out);
 // The app's RAPTOR switches (bit 0 = drone 1) as they came over LoRa, with the app's sequence number.
 void zpub_raptor_switch(uint8_t mask, uint8_t seq);
 bool zpub_raptor_forwarding(uint8_t *mask, uint8_t *seq);   // false: nothing from the app for 3 s
+// TEMPORARY (feat/flight-tests): the app's flight tests (castor-main castor_supervisor flight_test).
+typedef struct {
+    uint8_t state, reason, test, seq_done, mode;   // castor_interfaces/FlightTestState
+    uint16_t datum_id;
+    int16_t z_error_cm;
+    bool map_ok, armed, settled;
+    float height;                                  // m above its take-off point
+    int64_t got_us;
+} zpub_test_t;
+bool zpub_test(int i, zpub_test_t *out);           // false: no report from Pi i in the last 1.5 s
+// An 0xCD frame's fields: passed on to every drone as /team/test, 4 times 0.5 s apart.
+// false: not a valid command (nothing sent).
+bool zpub_test_command(uint8_t seq, uint8_t cmd, uint8_t mask, uint8_t a, uint8_t b, uint8_t c);
+uint8_t zpub_test_seq(void);                       // the last one taken
+// The datum (0xCE): kept in NVS, sent to every drone as /team/datum once a second.
+void zpub_datum_set(uint16_t id, int32_t lat_e7, int32_t lon_e7, int32_t alt_mm);
+uint16_t zpub_datum_id(void);                      // 0: none
 int zpub_peer_count(void);
 const char *zpub_peer_name(int i);
 const char *zpub_peer_ip(int i);
